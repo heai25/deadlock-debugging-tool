@@ -79,4 +79,20 @@ agent prompt must use deterministically:
    member syntax from the matched exemplars.
 6. **Diff classifier** (`classify_mips_diff`): on any retry, apply the exact
    ee-gcc stack, register-order, width (s32/u32) or branch-polarity
-   transformation it returns from the diff listing.
+   transformation it returns from the diff listing.7. **Beam search (best-of-N)**: retries always mutate the highest-scoring
+   draft seen so far, scored by (matched_words, -penalty) from
+   `score_diff_output`. A regressing iteration never becomes the base for
+   the next one.
+8. **SIZE-gap triage** (`inline_hints`): when the fact sheet lists inline
+   hints (VU0 macro blocks, inlined normalize/divide, constant-division
+   strength reduction, leaf bodies over 45 instructions with zero `jal`,
+   repeated instruction blocks), treat them as inlined helpers or unrolled
+   constant-trip loops before assuming a missing branch.
+9. **Deterministic pre-verify normalization**: every candidate passes
+   `normalize_c_candidate` (INCLUDE_ASM strip, repo typedef mapping,
+   auto-extern for undeclared statement-position jal targets, optional host
+   gcc syntax gate) before try_func runs, so iterations are spent on real
+   diffs, not trivia. Unmatched functions land their beam best in
+   `nonmatching/` with the verdict header per docs/contributing/
+   nonmatching.md; the queue is grouped by translation unit (same target .c
+   consecutively) to keep the server KV cache hot.

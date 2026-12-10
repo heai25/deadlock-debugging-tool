@@ -211,6 +211,7 @@ class Rac4DecompTool:
             "caller_signatures": self.find_caller_signatures(func_name),
             "inferred_structs": self.infer_struct_candidates(disasm),
             "matched_exemplars": self.find_matched_exemplars(disasm),
+            "inline_hints": self.detect_inline_patterns(disasm),
             "m2c_draft": m2c_draft,
         }
 
@@ -809,6 +810,162 @@ class Rac4DecompTool:
                             f"or branch polarity")
         return dirs
 
+    # ---- Beam search scoring, SIZE-gap triage, candidate normalization ----
+
+    def score_diff_output(self, diff_output: str, target_bytes: int) -> tuple:
+        """Beam score for one verify result: (matched_words, -penalty), so a
+        retry never regresses the draft the next iteration builds on. Handles
+        the repo verdicts (EXACT / BYTES n/size / SIZE ours X / retail Y /
+        COMPILE) plus generic < > diff lines as a fallback."""
+        text = diff_output or ""
+        target_words = max(1, target_bytes // 4)
+        if re.search(r"\bEXACT\b", text):
+            return (target_words, 0)
+        m = re.search(r"BYTES\s+(\d+)/(\d+)", text)
+        if m:
+            diff_bytes, total = int(m.group(1)), int(m.group(2))
+            return (max(0, total - diff_bytes) // 4, -diff_bytes)
+        m = re.search(r"SIZE ours (\d+) / retail (\d+)", text)
+        if m:
+            ours, retail = int(m.group(1)), int(m.group(2))
+            return (min(ours, retail) // 4, -abs(ours - retail))
+        if "COMPILE" in text:
+            return (0, -target_words)  # a compile failure must never beat a near miss
+        diff_lines = [l for l in text.splitlines() if re.match(r"^\s*(?:<|>|\+|-)", l)]
+        mismatched = max(1, len(diff_lines) // 2) if diff_lines else target_words
+        return (max(0, target_words - mismatched), -mismatched)
+
+    def detect_inline_patterns(self, disasm: str) -> list:
+        """SIZE-gap triage: which inlined helper/macro expands into this body.
+        Insomniac PS2 SIZE gaps are usually inlined static helpers or unrolled
+        constant-trip loops, not missing branches."""
+        hints = []
+        if re.search(r"\b(lqc2|sqc2|vadd|vmul|vmadd|vsub|vmove|vfadd|vfmul|vfsub|vfsep)\b", disasm):
+            hints.append("INLINE VU0 VECTOR MACRO: COP2 (`lqc2`/`sqc2`/`v*`) instructions present "
+                         "- use the existing VECTOR helpers in include/vu0.h / math.h rather than "
+                         "scalar float math; helper bodies inline, adding instructions with no jal.")
+        if re.search(r"\bsqrt\.s\b", disasm) and re.search(r"\bdiv\.s\b", disasm):
+            hints.append("INLINE VECTOR NORMALIZE / DISTANCE: `sqrt.s` + `div.s` without a `jal` "
+                         "means an inlined vector_normalize() or 1.0f / sqrtf(...); do not invent a call.")
+        if (re.search(r"\bmult\b", disasm) and re.search(r"\bmfhi\b", disasm)
+                and re.search(r"\bsra\b", disasm)):
+            hints.append("SIGNED INTEGER DIVISION BY CONSTANT: `mult` + `mfhi` + `sra` is ee-gcc "
+                         "strength-reduction for `x / CONST` - write `/ CONST`, not manual shifts.")
+        jal_count = len(re.findall(r"\bjal\b", disasm))
+        body_lines = len(re.findall(r"(?:[0-9A-Fa-f]{6,16}:\s|/\*\s*[0-9A-Fa-f]{4,16})", disasm))
+        if jal_count == 0 and body_lines > 45:
+            hints.append(f"LEAF FUNCTION WITH LARGE BODY ({body_lines} instrs, zero `jal`): "
+                         "check for unrolled loops or inlined struct copy/zero loops "
+                         "(constant trip counts < 4 unroll under -O2).")
+        freq = {}
+        for m in re.finditer(r":\s+([a-z][a-z0-9.]*)", disasm):
+            freq[m.group(1)] = freq.get(m.group(1), 0) + 1
+        hot = sorted(k for k, v in freq.items() if v >= 6)
+        if hot and jal_count == 0:
+            hints.append("REPEATED INSTRUCTION BLOCK: " + ", ".join(hot[:4]) +
+                         " repeat many times with no `jal` - likely an unrolled loop or "
+                         "inlined copy/clear loop.")
+        return hints
+
+    def normalize_c_candidate(self, c_code: str, c_path: Path, decoded: dict) -> tuple:
+        """Deterministic pre-verify fixes so the model does not waste iterations
+        on trivia: strip leftover INCLUDE_ASM, map bare C primitives to the repo
+        typedefs when the file uses them, and auto-declare jal-target symbols
+        the candidate calls in statement position but never declares. Returns
+        (code, notes)."""
+        notes = []
+        text = c_code
+        if re.search(r"INCLUDE_ASM\s*\(", text):
+            text = re.sub(r"^[ \t]*INCLUDE_ASM\s*\([^)]*\)[ \t]*;[ \t]*\n", "", text, flags=re.M)
+            notes.append("stripped leftover INCLUDE_ASM line(s)")
+        file_text = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
+        uses_typedefs = bool(re.search(r"\b(s32|u32|s16|u16|s8|u8)\b", text + "\n" + file_text)) \
+            or "common.h" in file_text
+        if uses_typedefs:
+            for old, new in [(r"\bunsigned int\b", "u32"), (r"\bunsigned char\b", "u8"),
+                             (r"\bunsigned short\b", "u16"), (r"\bsigned char\b", "s8"),
+                             (r"\bshort int\b", "s32"), (r"\bshort\b", "s16"),
+                             (r"\bint\b", "s32")]:
+                text = re.sub(old, new, text)
+            if re.search(r"\bf32\b", file_text):
+                text = re.sub(r"\bfloat\b", "f32", text)
+            notes.append("mapped bare C primitives to repo typedefs")
+        # Auto-extern: jal targets the candidate calls in statement position but
+        # never declares. `extern void NAME();` is old-style C: no prototype, so
+        # codegen of the target function is unchanged.
+        called = {c for c in re.findall(r"\bjal\s+([A-Za-z_][A-Za-z0-9_]*)", decoded.get("asm", ""))
+                  if not c.startswith("func_8000")}
+        declared = set(re.findall(r"extern\s+[\w\* ]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", text))
+        defined = set(re.findall(
+            r"^[ \t]*(?:static\s+)?[\w\* ]+\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{", text, re.M))
+        need = []
+        for sym in sorted(called):
+            if sym in declared or sym in defined:
+                continue
+            if re.search(r"(?:^|[;{}])\s*" + re.escape(sym) + r"\s*\(", text, re.M):
+                need.append(sym)
+        if need:
+            lines = text.splitlines()
+            insert_at = 0
+            for idx, l in enumerate(lines):
+                if not l.strip() or l.startswith("/*") or l.startswith("#include"):
+                    insert_at = idx + 1
+                else:
+                    break
+            lines[insert_at:insert_at] = [f"extern void {n}();" for n in need]
+            text = "\n".join(lines) + "\n"
+            notes.append("injected extern declarations for: " + ", ".join(need))
+        # Optional 20ms host-gcc syntax gate (skipped when includes make it
+        # meaningless or no host compiler exists).
+        if shutil.which("gcc") and "#include" not in text:
+            shim = ("typedef signed char s8; typedef unsigned char u8;\n"
+                    "typedef signed short s16; typedef unsigned short u16;\n"
+                    "typedef signed int s32; typedef unsigned int u32;\n"
+                    "typedef float f32; typedef double f64;\n")
+            with tempfile.NamedTemporaryFile(suffix=".c", delete=False, mode="w",
+                                             encoding="utf-8") as tf:
+                tf.write(shim + text)
+                tmp_c = tf.name
+            try:
+                proc = subprocess.run(["gcc", "-fsyntax-only", "-w", tmp_c],
+                                      capture_output=True, text=True, timeout=20)
+                if proc.returncode != 0:
+                    err = proc.stderr.strip().splitlines()[0][:160] if proc.stderr.strip() else "?"
+                    if need:
+                        # the injection may be what broke it: roll back, keep the rest
+                        text = re.sub(r"^extern void [A-Za-z0-9_]+\(\);\n", "", text, flags=re.M)
+                        notes.append(f"syntax check failed after extern injection (rolled back): {err}")
+                    else:
+                        notes.append(f"gcc -fsyntax-only error: {err}")
+            finally:
+                Path(tmp_c).unlink(missing_ok=True)
+        return text, notes
+
+    def save_near_miss(self, func_name: str, c_path: Path, best_code: str,
+                       verdict: str, score: tuple, hints: list) -> str:
+        """Repo near-miss protocol (docs/contributing/nonmatching.md): the best
+        beam candidate goes to nonmatching/ with a header stating what still
+        differs and how to reproduce it. The README index is hand-kept, so this
+        never touches it."""
+        rel = Path("core")
+        try:
+            parts = c_path.resolve().relative_to(self.repo_root.resolve()).parts
+            if parts and parts[0] == "src" and len(parts) > 1:
+                rel = Path(parts[1])
+        except (ValueError, OSError):
+            pass
+        dest_dir = self.repo_root / "nonmatching" / rel
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{func_name}.c"
+        header = (f"/* Not matching yet: {verdict} (tools/try_func.py {func_name} --diff). "
+                  f"Not part of the build. */\n")
+        if hints:
+            header += "/* SIZE-gap hints: " + " | ".join(hints) + " */\n"
+        header += (f"/* agent beam best: matched_words={score[0]}, penalty={score[1]} "
+                   f"(best-of-N, saved automatically). */\n")
+        dest.write_text(header + best_code.strip() + "\n", encoding="utf-8")
+        return dest.relative_to(self.repo_root).as_posix()
+
     # ---- Live struct-offset / header inspector (include/**/*.h) ----
 
     _SIZE_BY_TYPE = {
@@ -910,7 +1067,12 @@ SYS_PROMPT = (
 
 
 def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, endpoint: str,
-                          model: str, max_iters: int, auto_promote: bool) -> bool:
+                          model: str, max_iters: int, auto_promote: bool,
+                          target_bytes: int = 0, save_near_miss: bool = True) -> bool:
+    """Best-of-N beam: every retry mutates the highest-scoring draft seen so
+    far, so a later regression can never drag the search backwards. The beam
+    best goes to nonmatching/ when the function does not match (repo protocol:
+    docs/contributing/nonmatching.md)."""
     decoded = tool.decode_s_file(s_file)
     decoded["asm"] = tool.resolve_disasm_names(decoded["asm"])
     c_path = tool.find_target_c_file(func_name, s_file)
@@ -920,6 +1082,7 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
         f"// Matched Exemplar ({ex['file']}) - shares {ex['shared_symbols']}:\n{ex['code']}"
         for ex in decoded.get("matched_exemplars", [])
     )
+    inline_hints = tool.detect_inline_patterns(decoded["asm"])
     fact_sheet = json.dumps(
         {
             "compiler_profile": decoded["compiler_profile"],
@@ -928,9 +1091,13 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
             "jump_tables": decoded["jump_tables"],
             "caller_signatures": decoded["caller_signatures"],
             "inferred_structs": decoded["inferred_structs"],
+            "inline_hints": inline_hints,
         },
         indent=2,
     )
+    if not target_bytes:
+        target_bytes = max(4, len(re.findall(r"(?:[0-9A-Fa-f]{6,16}:\s|/\*\s*[0-9A-Fa-f]{4,16})",
+                                             decoded["asm"])) * 4)
     messages = [
         {"role": "system", "content": SYS_PROMPT},
         {"role": "user", "content": (
@@ -940,6 +1107,7 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
             f"Matched Repo Exemplars (byte-exact C; copy their idioms):\n\n{exemplar_text or '(none found)'}\n\n"
             f"Surrounding C Context ({c_path.name}):\n\n{c_context}\n")},
     ]
+    best = None  # (score, code, verdict, iteration)
     for i in range(1, max_iters + 1):
         print(f"[{func_name}] Iter {i}/{max_iters} -> {model}...", flush=True)
         try:
@@ -949,33 +1117,74 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
             return False
         code_match = re.search(r"```(?:c)?\n(.*?)```", reply, re.DOTALL)
         c_code = code_match.group(1).strip() if code_match else reply.strip()
+        c_code, notes = tool.normalize_c_candidate(c_code, c_path, decoded)
         res = tool.verify_c_candidate(func_name, c_path, c_code)
         if res["matched"]:
             print(f"[MATCHED] {func_name} matched 100% on iteration {i}!", flush=True)
             if auto_promote:
                 print(tool.promote_function(func_name, s_file), flush=True)
             return True
-        print(f"[{func_name}] Iter {i} diff:\n{res['diff_output'][:500]}", flush=True)
+        diff_text = res["diff_output"] or ""
+        verdict = diff_text.splitlines()[0][:160] if diff_text else "(no verdict)"
+        score = tool.score_diff_output(diff_text, target_bytes)
+        if best is None or score > best[0]:
+            best = (score, c_code, verdict, i)
+            print(f"[{func_name}] Iter {i}: beam best {score} ({verdict})", flush=True)
+        else:
+            print(f"[{func_name}] Iter {i}: {score} regressed vs beam best "
+                  f"{best[0]} - rebuilding on the best draft", flush=True)
+        dirs = tool.classify_mips_diff(diff_text)
+        note_text = "\nNormalizer notes: " + "; ".join(n for n in notes if n) if notes else ""
+        dir_text = "\nRewrite directives: " + "; ".join(dirs[:6]) if dirs else ""
         messages = messages[:2] + [
-            {"role": "assistant", "content": f"```c\n{c_code}\n```"},
+            {"role": "assistant", "content": f"```c\n{best[1]}\n```"},
             {"role": "user", "content": (
-                "Not byte-identical yet. diff output:\n\n" + res["diff_output"] + "\n\n"
+                f"Not byte-identical yet. The BEST draft so far is iteration {best[3]} "
+                f"(score {best[0]}); this iteration scored {score}. Verdict: {verdict}\n\n"
+                + diff_text + note_text + dir_text + "\n\n"
                 "Fix stack frame size, register allocation order, or signed/unsigned/float casts. "
-                "Output ONLY the updated ```c block.")},
+                "Rebuild on the BEST draft above. Output ONLY the updated ```c block.")},
         ]
+    if best is not None and save_near_miss:
+        saved = tool.save_near_miss(func_name, c_path, best[1], best[2], best[0], inline_hints)
+        print(f"[NEAR-MISS SAVED] {func_name} -> {saved} (beam best {best[0]}, iter {best[3]})",
+              flush=True)
     print(f"[SKIPPED] {func_name} did not match within {max_iters} iterations.", flush=True)
     return False
 
 
 def run_batch_queue(tool: Rac4DecompTool, max_bytes: int, target_matches: int, endpoint: str,
                     model: str, max_iters: int, auto_commit: bool, author_name: str,
-                    author_email: str, auto_branch: bool, with_c: bool):
+                    author_email: str, auto_branch: bool, with_c: bool,
+                    group_by_tu: bool = True, save_near_miss: bool = True):
     candidates = tool.discover_unmatched(max_bytes, with_c=with_c)
-    print(f"[QUEUE] Loaded {len(candidates)} unmatched functions <= {max_bytes}B.", flush=True)
+    if group_by_tu and candidates:
+        # Translation-unit grouping: consecutive functions from the same target
+        # .c keep the server's KV cache hot (that file's headers, extern globals
+        # and matched exemplars stay pinned in VRAM) and let each function learn
+        # from the previous one in its file. Groups are ordered by their smallest
+        # member; smallest first within each TU.
+        groups = {}
+        for fn in candidates:
+            try:
+                key = str(tool.find_target_c_file(fn["name"], fn["path"]))
+            except Exception:
+                key = fn["path"]
+            groups.setdefault(key, []).append(fn)
+        ordered = []
+        for key in sorted(groups, key=lambda k: min(f["bytes"] for f in groups[k])):
+            ordered.extend(sorted(groups[key], key=lambda f: f["bytes"]))
+        print(f"[QUEUE] Grouped {len(candidates)} functions into {len(groups)} "
+              f"translation units (TU-local order).", flush=True)
+        candidates = ordered
+    else:
+        print(f"[QUEUE] Loaded {len(candidates)} unmatched functions <= {max_bytes}B.", flush=True)
     for fn in candidates:
         if tool.get_staged_count() >= target_matches:
             break
-        match_single_function(tool, fn["name"], fn["path"], endpoint, model, max_iters, auto_promote=True)
+        match_single_function(tool, fn["name"], fn["path"], endpoint, model, max_iters,
+                              auto_promote=True, target_bytes=fn["bytes"],
+                              save_near_miss=save_near_miss)
     staged = tool.get_staged_count()
     print(f"[QUEUE DONE] Staged matches: {staged}/{target_matches}", flush=True)
     if auto_commit and staged >= target_matches:
@@ -999,6 +1208,10 @@ if __name__ == "__main__":
     parser.add_argument("--auto-commit", action="store_true")
     parser.add_argument("--auto-branch", action="store_true")
     parser.add_argument("--with-c", action="store_true")
+    parser.add_argument("--no-near-miss", action="store_true",
+                        help="Do not save the beam-best near miss to nonmatching/")
+    parser.add_argument("--no-group", action="store_true",
+                        help="Queue globally by size instead of grouping by translation unit")
     parser.add_argument("--promote")
     parser.add_argument("--batch-commit", action="store_true")
     parser.add_argument("--force-commit", action="store_true")
@@ -1027,11 +1240,13 @@ if __name__ == "__main__":
             print(f"{fn['name']}\t{fn['path']}\t{fn['bytes']}\t{int(fn['has_raw_words'])}")
     elif args.agent_match and args.s_file:
         match_single_function(tool, args.agent_match, args.s_file, args.endpoint, args.model,
-                              args.max_iters, args.auto_promote)
+                              args.max_iters, args.auto_promote,
+                              save_near_miss=not args.no_near_miss)
     elif args.queue_batch is not None:
         run_batch_queue(tool, args.max_bytes, args.queue_batch, args.endpoint, args.model,
                         args.max_iters, args.auto_commit, args.git_name, args.git_email,
-                        args.auto_branch, args.with_c)
+                        args.auto_branch, args.with_c, group_by_tu=not args.no_group,
+                        save_near_miss=not args.no_near_miss)
     elif args.promote and args.s_file:
         print(tool.promote_function(args.promote, args.s_file))
     elif args.save_git_user:
@@ -1081,6 +1296,7 @@ if __name__ == "__main__":
                 "caller_signatures": tool.find_caller_signatures(args.inspect_func),
                 "inferred_structs": tool.infer_struct_candidates(asm),
                 "matched_exemplars": [e["file"] for e in tool.find_matched_exemplars(asm)],
+                "inline_hints": tool.detect_inline_patterns(asm),
             }, indent=2))
     elif args.scan_textures:
         for item in tool.scan_texture_mappings():
