@@ -984,7 +984,6 @@ if __name__ == "__main__":
     parser.add_argument("--lookup-struct", help="Query struct name or hex byte offset (e.g. Moby or 0x10)")
     parser.add_argument("--exemplars", help="Show the matched exemplars the agent prompt would inject for FUNC")
     parser.add_argument("--inspect-func", help="Print FUNC's full grounded fact sheet (retail disasm) as JSON")
-    parser.add_argument("--inspect-func", help="Print FUNC's full grounded fact sheet (retail disasm) as JSON")
     parser.add_argument("--decode-tex")
     parser.add_argument("--tex-w", type=int, default=512)
     parser.add_argument("--tex-h", type=int, default=512)
@@ -1055,32 +1054,6 @@ if __name__ == "__main__":
                 "caller_signatures": tool.find_caller_signatures(args.inspect_func),
                 "inferred_structs": tool.infer_struct_candidates(asm),
                 "matched_exemplars": [e["file"] for e in tool.find_matched_exemplars(asm)],
-            }, indent=2))
-    elif args.inspect_func:
-        asm = tool.retail_disasm(args.inspect_func)
-        if not asm:
-            print(f"(no PAL place / disassembly for {args.inspect_func})")
-        else:
-            c_path = None
-            near = sorted((tool.repo_root / "nonmatching").rglob(args.inspect_func + ".c"))
-            if near:
-                c_path = near[0]
-            resolved = {}
-            if not hasattr(tool, "_symbol_sizes"):
-                tool._symbol_sizes = tool._build_symbol_size_map()
-            for addr_hex in re.findall(r"0x([0-9a-fA-F]{6,8})", asm):
-                addr = int(addr_hex, 16)
-                if addr in tool.symbol_map:
-                    sz = tool._symbol_sizes.get(addr)
-                    resolved[f"0x{addr:08X}"] = f"{tool.symbol_map[addr]}" + (f" (est. {sz} bytes)" if sz else "")
-            print(json.dumps({
-                "compiler_profile": tool.detect_compiler_profile(asm, c_path),
-                "resolved_symbols": resolved,
-                "rodata_constants": tool.extract_rodata_constants(asm, args.inspect_func),
-                "jump_tables": tool.detect_jump_tables(asm),
-                "caller_signatures": tool.find_caller_signatures(args.inspect_func),
-                "inferred_structs": tool.infer_struct_candidates(asm),
-                "matched_exemplars": [ex["file"] for ex in tool.find_matched_exemplars(asm)],
             }, indent=2))
     elif args.scan_textures:
         for item in tool.scan_texture_mappings():
