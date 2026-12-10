@@ -519,6 +519,7 @@ class Rac4DecompTool:
         same translation unit solves operand order / spill idioms that guessing
         cannot (the func_L01_00570278 case). Only matched files are learned
         from: INCLUDE_ASM / nonmatching markers exclude the rest."""
+        disasm = self.resolve_disasm_names(disasm)
         keywords = set(re.findall(r"\bjal\s+([A-Za-z0-9_]+)", disasm))
         keywords |= set(re.findall(r"\b(D_[0-9A-Fa-f]{6,8})\b", disasm))
         keywords |= set(re.findall(r"\b(func_(?:L\d\d_)?[0-9A-Fa-f]{8})\b", disasm))
@@ -536,6 +537,31 @@ class Rac4DecompTool:
                                   "shared_symbols": hits, "code": text.strip()})
         exemplars.sort(key=lambda x: (-len(x["shared_symbols"]), len(x["code"])))
         return exemplars[:top_k]
+
+    def _addr_names(self) -> dict:
+        """retail address (0x80000000+offset) -> catalogue name, from every
+        place in config/pal/map.tsv. Lets func_80XXXXXX tokens in disasm match
+        the src/ symbol names exemplars and callers are searched by."""
+        if not hasattr(self, "_addr_names_map"):
+            d = {}
+            m = self.repo_root / "config" / "pal" / "map.tsv"
+            if m.exists():
+                for line in m.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    cols = line.split("\t")
+                    if not cols or cols[0].startswith("#"):
+                        continue
+                    for field in cols[4:]:
+                        for part in field.split(","):
+                            mm = re.match(r"level_\d\d:\.text:([0-9A-Fa-f]+):", part.strip())
+                            if mm:
+                                d.setdefault(int(mm.group(1), 16), cols[0])
+            self._addr_names_map = d
+        return self._addr_names_map
+
+    def resolve_disasm_names(self, disasm: str) -> str:
+        return re.sub(r"func_80([0-9A-Fa-f]{6})",
+                      lambda m: self._addr_names().get(int(m.group(1), 16), m.group(0)),
+                      disasm)
 
     def retail_disasm(self, name: str) -> str:
         """R5900 disassembly of NAME's retail bytes: PAL place from map.tsv,
@@ -886,6 +912,7 @@ SYS_PROMPT = (
 def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, endpoint: str,
                           model: str, max_iters: int, auto_promote: bool) -> bool:
     decoded = tool.decode_s_file(s_file)
+    decoded["asm"] = tool.resolve_disasm_names(decoded["asm"])
     c_path = tool.find_target_c_file(func_name, s_file)
     c_context = tool.extract_local_c_context(c_path, func_name)
     m2c_section = f"m2c Baseline:\n\n{decoded['m2c_draft']}\n\n" if decoded["m2c_draft"] else ""
@@ -1034,7 +1061,7 @@ if __name__ == "__main__":
             print(ex["code"])
             print()
     elif args.inspect_func:
-        asm = tool.retail_disasm(args.inspect_func)
+        asm = tool.resolve_disasm_names(tool.retail_disasm(args.inspect_func))
         if not asm:
             print(f"(no PAL place / disassembly for {args.inspect_func})")
         else:
