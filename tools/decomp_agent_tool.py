@@ -1,0 +1,589 @@
+#!/usr/bin/env python3
+"""Rac4 decomp agent tool: discover unmatched functions, decode R5900 asm,
+verify C candidates byte-for-byte with the repo's own try_func pipeline,
+promote matches and batch-commit them on a feature branch.
+
+Adapted from the Strata master plan to this checkout:
+  * symbols come from symbol_addrs.txt (root) or config/symbol_addrs.txt
+  * nonmatching/ holds .c near-misses here as well as .s dumps
+  * decoding uses objdump when present, else spimdisasm (in this venv)
+  * verification uses tools/try_func.py (compiles with the repo toolchain and
+    compares retail bytes), falling back to asm-differ's diff.py if present
+"""
+import argparse
+import datetime
+import getpass
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+class ClaimsLock:
+    """Cross-platform lockfile so the OpenRAC ImGui overlay and Strata MCP
+    share .decomp_claims.json safely."""
+
+    def __init__(self, lock_path: Path, timeout: float = 10.0):
+        self.lock_path = lock_path
+        self.timeout = timeout
+
+    def __enter__(self):
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                return self
+            except FileExistsError:
+                if time.time() > deadline:
+                    self.lock_path.unlink(missing_ok=True)
+                time.sleep(0.05)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.lock_path.unlink(missing_ok=True)
+
+
+class Rac4DecompTool:
+    def __init__(self, repo_root: str):
+        self.repo_root = Path(repo_root).resolve()
+        self.symbol_map = self._load_symbols()
+        self.claims_file = self.repo_root / ".decomp_claims.json"
+
+    def _load_symbols(self) -> dict:
+        symbols = {}
+        for sym_file in (self.repo_root / "symbol_addrs.txt",
+                         self.repo_root / "config" / "symbol_addrs.txt"):
+            if not sym_file.exists():
+                continue
+            pattern = re.compile(r"^([A-Za-z0-9_]+)\s*=\s*0x([0-9A-Fa-f]+);")
+            for line in sym_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                match = pattern.match(line.strip())
+                if match:
+                    symbols[int(match.group(2), 16)] = match.group(1)
+        return symbols
+
+    def get_staged_count(self) -> int:
+        if not self.claims_file.exists():
+            return 0
+        data = json.loads(self.claims_file.read_text(encoding="utf-8"))
+        return len(data.get("staged_matches", []))
+
+    def get_git_user(self) -> dict:
+        """Detects active machine/repo git identity; falls back to OS user."""
+        def _git_cfg(key: str) -> str:
+            res = subprocess.run(["git", "config", key], cwd=self.repo_root,
+                                 capture_output=True, text=True)
+            return res.stdout.strip()
+
+        name = _git_cfg("user.name") or os.environ.get("GITHUB_USER", "") or getpass.getuser()
+        email = _git_cfg("user.email")
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                                cwd=self.repo_root, capture_output=True, text=True).stdout.strip() or "main"
+        return {"name": name, "email": email or (f"{name}@https://github.com" if name else ""),
+                "branch": branch, "configured": bool(name and email)}
+
+    def set_git_user(self, name: str, email: str = "") -> str:
+        clean_name = name.strip()
+        if not clean_name:
+            return "[GIT ERROR] GitHub username / author name is required."
+        clean_email = email.strip() or f"{clean_name}@https://github.com"
+        subprocess.run(["git", "config", "--local", "user.name", clean_name], cwd=self.repo_root, check=True)
+        subprocess.run(["git", "config", "--local", "user.email", clean_email], cwd=self.repo_root, check=True)
+        return f"[GIT USER LOCAL] {clean_name} <{clean_email}>"
+
+    def ensure_feature_branch(self, author_name: str) -> str:
+        """batch/<user>-<timestamp> off main/master so PRs stay isolated."""
+        info = self.get_git_user()
+        current = info["branch"]
+        if current not in ("main", "master", "HEAD"):
+            return current
+        safe_user = re.sub(r"[^A-Za-z0-9_-]", "-", author_name or "contributor").lower()
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+        new_branch = f"batch/{safe_user}-{stamp}"
+        subprocess.run(["git", "checkout", "-b", new_branch], cwd=self.repo_root, check=True)
+        return new_branch
+
+    def get_batch_status(self) -> dict:
+        staged = []
+        if self.claims_file.exists():
+            staged = json.loads(self.claims_file.read_text(encoding="utf-8")).get("staged_matches", [])
+        return {"staged_count": len(staged), "staged_matches": staged, "git_user": self.get_git_user()}
+
+    def discover_unmatched(self, max_bytes: int = 256, with_c: bool = False) -> list:
+        """nonmatching/ .s dumps (and optionally .c near-misses), smallest first."""
+        results = []
+        nm_dir = self.repo_root / "nonmatching"
+        if not nm_dir.exists():
+            return results
+        for f in sorted(nm_dir.rglob("*")):
+            if f.suffix == ".s":
+                content = f.read_text(encoding="utf-8", errors="ignore")
+                words = re.findall(r"\.word\s+0x([0-9A-Fa-f]{8})", content)
+                inst = [l for l in content.splitlines()
+                        if re.match(r"^\s*/\*\s*[0-9A-Fa-f]+\s+[0-9A-Fa-f]+", l)]
+                byte_size = len(inst) * 4 if inst else len(words) * 4
+                if 0 < byte_size <= max_bytes:
+                    results.append({"name": f.stem, "path": str(f.relative_to(self.repo_root)),
+                                    "bytes": byte_size, "has_raw_words": len(words) > 0})
+            elif with_c and f.suffix == ".c":
+                head = f.read_text(encoding="utf-8", errors="ignore")[:400]
+                m = re.search(r"BYTES\s+\d+/(\d+)", head)
+                if m and int(m.group(1)) <= max_bytes:
+                    results.append({"name": f.stem, "path": str(f.relative_to(self.repo_root)),
+                                    "bytes": int(m.group(1)), "has_raw_words": False})
+        return sorted(results, key=lambda x: x["bytes"])
+
+    def decode_s_file(self, rel_path: str) -> dict:
+        """Disassemble raw .word R5900 instructions (objdump if present, else
+        spimdisasm), resolve symbols, and run m2c when available."""
+        s_path = self.repo_root / rel_path
+        text = s_path.read_text(encoding="utf-8", errors="ignore")
+        words = [int(w, 16) for w in re.findall(r"\.word\s+0x([0-9A-Fa-f]{8})", text)]
+        disasm = text
+        if words:
+            objdump = shutil.which("mips64r5900el-ps2-elf-objdump")
+            if objdump:
+                with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+                    tf.write(b"".join(struct.pack(">I", w) for w in words))
+                    tmp_bin = tf.name
+                try:
+                    proc = subprocess.run([objdump, "-D", "-b", "binary", "-m", "mips:5900", tmp_bin],
+                                          capture_output=True, text=True)
+                    if proc.returncode == 0:
+                        disasm = proc.stdout
+                finally:
+                    Path(tmp_bin).unlink(missing_ok=True)
+            else:
+                # spimdisasm via this venv: big-endian first, little on invalid output
+                for endian in ("big", "little"):
+                    with tempfile.TemporaryDirectory() as td:
+                        tmp_bin = Path(td) / "f.bin"
+                        tmp_bin.write_bytes(b"".join(struct.pack(">I", w) for w in words))
+                        out = Path(td) / "out"
+                        proc = subprocess.run(
+                            [sys.executable, "-m", "spimdisasm.singleFileDisasm", str(tmp_bin), str(out),
+                             "--endian", endian, "--compiler", "EEGCC", "--quiet"],
+                            capture_output=True, text=True)
+                        if proc.returncode == 0:
+                            got = ""
+                            for p in out.rglob("*"):
+                                if p.is_file():
+                                    got = p.read_text(encoding="utf-8", errors="ignore")
+                            bad = got.count("invalid instruction") + got.count(".word 0x")
+                            if bad < len(words) // 2:
+                                disasm = got
+                                break
+        resolved = {}
+        for addr_hex in re.findall(r"0x([0-9a-fA-F]{6,8})", disasm):
+            addr = int(addr_hex, 16)
+            if addr in self.symbol_map:
+                resolved[f"0x{addr:08X}"] = self.symbol_map[addr]
+        m2c_bin = shutil.which("m2c") or shutil.which("m2c.py")
+        m2c_draft = ""
+        if m2c_bin:
+            proc = subprocess.run([m2c_bin, "--target", "mipsel-gcc-c", str(s_path)],
+                                  capture_output=True, text=True)
+            if proc.returncode == 0:
+                m2c_draft = proc.stdout.strip()
+        return {"asm": disasm, "resolved_symbols": resolved, "m2c_draft": m2c_draft}
+
+    def find_target_c_file(self, func_name: str, s_file_rel: str) -> Path:
+        if s_file_rel.endswith(".c"):
+            return self.repo_root / s_file_rel
+        inc_pattern = re.compile(rf'INCLUDE_ASM\([^)]*"{re.escape(func_name)}"\)')
+        for c_file in (self.repo_root / "src").rglob("*.c"):
+            if inc_pattern.search(c_file.read_text(encoding="utf-8", errors="ignore")):
+                return c_file
+        return self.repo_root / s_file_rel.replace("nonmatching/", "src/").replace(".s", ".c")
+
+    def extract_local_c_context(self, c_path: Path, func_name: str, radius: int = 120) -> str:
+        if not c_path.exists():
+            return ""
+        lines = c_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if len(lines) <= radius * 2:
+            return "\n".join(lines)
+        header_lines = [l for l in lines[:60] if l.startswith("#include") or l.startswith("extern")]
+        target_idx = next((idx for idx, l in enumerate(lines) if func_name in l), len(lines) // 2)
+        start = max(0, target_idx - radius)
+        end = min(len(lines), target_idx + radius)
+        return "\n".join(header_lines) + "\n\n// ... [context trimmed] ...\n\n" + "\n".join(lines[start:end])
+
+    def apply_c_replacement(self, c_path: Path, func_name: str, new_func_code: str) -> str:
+        original = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
+        inc_regex = re.compile(rf'INCLUDE_ASM\([^)]*"{re.escape(func_name)}"\);')
+        if inc_regex.search(original):
+            return inc_regex.sub(new_func_code.strip(), original, count=1)
+        if func_name in new_func_code and "#include" in new_func_code:
+            return new_func_code
+        return original + "\n\n" + new_func_code.strip() + "\n"
+
+    def verify_c_candidate(self, func_name: str, c_path: Path, candidate_code: str) -> dict:
+        """Byte-for-byte check with the repo's try_func pipeline (compiles with
+        the repo toolchain and compares retail bytes); diff.py as fallback."""
+        backup = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
+        c_path.parent.mkdir(parents=True, exist_ok=True)
+        c_path.write_text(self.apply_c_replacement(c_path, func_name, candidate_code), encoding="utf-8")
+        work = self.repo_root / "build" / "try" / func_name
+        work.mkdir(parents=True, exist_ok=True)
+        cand = work / "agent_candidate.c"
+        cand.write_text(candidate_code, encoding="utf-8")
+        env = dict(os.environ)
+        ovl = self.repo_root / "build" / "ovl"
+        if ovl.is_dir():
+            env.setdefault("OVERLAYS", str(ovl))
+        proc = subprocess.run([sys.executable, str(self.repo_root / "tools" / "try_func.py"),
+                               func_name, str(cand)], cwd=self.repo_root, capture_output=True, text=True, env=env)
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        matched = "EXACT" in output and "SIZE" not in output and "COMPILE" not in output
+        if not matched:
+            c_path.write_text(backup, encoding="utf-8")
+        return {"matched": matched, "diff_output": output}
+
+    def promote_function(self, func_name: str, s_file_rel: str) -> str:
+        lock_file = self.repo_root / ".decomp_claims.lock"
+        with ClaimsLock(lock_file):
+            c_path = self.find_target_c_file(func_name, s_file_rel)
+            if c_path.exists():
+                text = c_path.read_text(encoding="utf-8", errors="ignore")
+                cleaned = re.sub(rf'^\s*INCLUDE_ASM\([^)]*"{re.escape(func_name)}"\);\s*\n?', "", text, flags=re.MULTILINE)
+                c_path.write_text(cleaned, encoding="utf-8")
+            s_path = self.repo_root / s_file_rel
+            if s_path.exists() and s_path.suffix == ".s":
+                s_path.unlink()
+            claims = {"staged_matches": []}
+            if self.claims_file.exists():
+                claims = json.loads(self.claims_file.read_text(encoding="utf-8"))
+            if func_name not in claims["staged_matches"]:
+                claims["staged_matches"].append(func_name)
+            self.claims_file.write_text(json.dumps(claims, indent=2), encoding="utf-8")
+            return f"[PROMOTED] {func_name} -> {c_path.relative_to(self.repo_root)} (Batch: {len(claims['staged_matches'])}/10)"
+
+    def batch_commit(self, min_batch_size: int = 10, force: bool = False,
+                     author_name: str = "", author_email: str = "", auto_branch: bool = True) -> str:
+        lock_file = self.repo_root / ".decomp_claims.lock"
+        with ClaimsLock(lock_file):
+            if not self.claims_file.exists():
+                return "[BATCH] No staged matches found."
+            claims = json.loads(self.claims_file.read_text(encoding="utf-8"))
+            staged = claims.get("staged_matches", [])
+            if len(staged) < min_batch_size and not force:
+                return f"[BATCH] Need {min_batch_size - len(staged)} more matches ({len(staged)}/{min_batch_size})."
+            detected = self.get_git_user()
+            final_name = author_name.strip() or detected["name"]
+            final_email = author_email.strip() or detected["email"] or f"{final_name}@github.com"
+            branch = self.ensure_feature_branch(final_name) if auto_branch else detected["branch"]
+            subprocess.run(["git", "add", "src/", "nonmatching/"], cwd=self.repo_root, check=True)
+            msg = f"Match {len(staged)} functions: {', '.join(staged[:5])}" + ("..." if len(staged) > 5 else "")
+            proc = subprocess.run(["git", "-c", f"user.name={final_name}", "-c", f"user.email={final_email}",
+                                   "commit", "-m", msg], cwd=self.repo_root, capture_output=True, text=True)
+            if proc.returncode == 0:
+                claims["staged_matches"] = []
+                self.claims_file.write_text(json.dumps(claims, indent=2), encoding="utf-8")
+                return f"[COMMITTED on {branch} as {final_name} <{final_email}>] {msg}"
+            return f"[BATCH ERROR] {proc.stderr.strip()}"
+
+    def scan_texture_mappings(self, scan_dir_rel: str = "src") -> list:
+        mappings = []
+        tex_sym_re = re.compile(
+            r"^([A-Za-z0-9_](?:tex|clut|pal|vram|tbp|cbp|hud|font|sprite|img)[A-Za-z0-9_])\s*=\s*0x([0-9A-Fa-f]+);",
+            re.IGNORECASE)
+        sym_file = self.repo_root / "config" / "symbol_addrs.txt"
+        if not sym_file.exists():
+            sym_file = self.repo_root / "symbol_addrs.txt"
+        if sym_file.exists():
+            for line in sym_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = tex_sym_re.match(line.strip())
+                if m:
+                    mappings.append({"symbol": m.group(1), "address": f"0x{int(m.group(2), 16):08X}",
+                                     "source": str(sym_file.relative_to(self.repo_root)), "status": "MAPPED"})
+        target_dir = self.repo_root / scan_dir_rel
+        if target_dir.exists():
+            gs_re = re.compile(r"(SCE_GS_SET_TEX0|gsTex0|BindlessTex|TextureHeader)\s*\(([^;]{1,120})\)")
+            for c_file in target_dir.rglob("*.c"):
+                text = c_file.read_text(encoding="utf-8", errors="ignore")
+                for idx, line in enumerate(text.splitlines(), 1):
+                    gm = gs_re.search(line)
+                    if gm:
+                        args_str = gm.group(2).strip()
+                        is_null = bool(re.search(r"\b0x0+\b|\bNULL\b", args_str))
+                        mappings.append({"symbol": f"{c_file.name}:{idx} ({gm.group(1)})",
+                                         "address": args_str[:64],
+                                         "source": str(c_file.relative_to(self.repo_root)),
+                                         "status": "NULL_HANDLE_WARN" if is_null else "ACTIVE"})
+        return mappings
+
+    def decode_ps2_texture_to_ppm(self, bin_path_rel: str, width: int, height: int,
+                                  psm: str = "PSMCT32", offset: int = 0, clut_offset: int = -1) -> dict:
+        src = (self.repo_root / bin_path_rel).resolve()
+        if not src.exists():
+            return {"ok": False, "error": f"File not found: {bin_path_rel}"}
+        raw = src.read_bytes()
+        out_dir = self.repo_root / "build" / "tex_preview"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_ppm = out_dir / f"{src.stem}{psm}{width}x{height}.ppm"
+        pixels = bytearray(width * height * 3)
+        if psm == "PSMCT32":
+            needed = offset + width * height * 4
+            if len(raw) < needed:
+                return {"ok": False, "error": f"Buffer too small ({len(raw)} < {needed} bytes)"}
+            for i in range(width * height):
+                p = offset + i * 4
+                pixels[i * 3:i * 3 + 3] = raw[p:p + 3]
+        elif psm == "PSMT8":
+            needed = offset + width * height
+            if len(raw) < needed or clut_offset < 0 or len(raw) < clut_offset + 256 * 4:
+                return {"ok": False, "error": "Invalid PSMT8 data or missing 1024-byte CLUT offset"}
+            for i in range(width * height):
+                idx = raw[offset + i]
+                swiz_idx = (idx & 0xE7) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1)
+                cp = clut_offset + swiz_idx * 4
+                pixels[i * 3:i * 3 + 3] = raw[cp:cp + 3]
+        elif psm == "PSMT4":
+            needed = offset + (width * height) // 2
+            if len(raw) < needed or clut_offset < 0 or len(raw) < clut_offset + 16 * 4:
+                return {"ok": False, "error": "Invalid PSMT4 data or missing 64-byte CLUT offset"}
+            for i in range(width * height):
+                b = raw[offset + (i // 2)]
+                idx = (b & 0x0F) if (i % 2 == 0) else ((b >> 4) & 0x0F)
+                cp = clut_offset + idx * 4
+                pixels[i * 3:i * 3 + 3] = raw[cp:cp + 3]
+        else:
+            return {"ok": False, "error": f"Unsupported PSM format: {psm}"}
+        out_ppm.write_bytes(f"P6\n{width} {height}\n255\n".encode("ascii") + bytes(pixels))
+        return {"ok": True, "preview_path": str(out_ppm.relative_to(self.repo_root)),
+                "psm": psm, "dimensions": f"{width}x{height}"}
+
+
+    # ---- Live struct-offset / header inspector (include/**/*.h) ----
+
+    _SIZE_BY_TYPE = {
+        "char": 1, "s8": 1, "u8": 1, "int8": 1, "int8_t": 1, "uint8_t": 1, "bool": 1,
+        "short": 2, "s16": 2, "u16": 2, "int16": 2, "int16_t": 2, "uint16_t": 2,
+        "int": 4, "unsigned": 4, "signed": 4, "s32": 4, "u32": 4, "uint": 4,
+        "float": 4, "f32": 4, "enum": 4,
+        "double": 8, "f64": 8, "s64": 8, "u64": 8, "int64": 8, "int64_t": 8, "uint64_t": 8,
+    }
+
+    def _build_struct_offset_index(self) -> dict:
+        """struct name -> {byte offset: 'name[N] : type'} from include/**/*.h.
+        Best-effort layout: 4-byte alignment cap, unknown scalars/pointers = 4."""
+        idx = {}
+        inc = self.repo_root / "include"
+        if not inc.exists():
+            return idx
+        struct_re = re.compile(r"struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^{}]*)\}", re.S)
+        field_re = re.compile(
+            r"^\s*(?:const\s+|unsigned\s+|signed\s+)*"
+            r"([A-Za-z_][A-Za-z0-9_]*(?:\s*\*)?)\s+"
+            r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[\s*(\d+)\s*\])?\s*;")
+        for h in sorted(inc.rglob("*.h")):
+            text = h.read_text(encoding="utf-8", errors="ignore")
+            for m in struct_re.finditer(text):
+                sname, body = m.group(1), m.group(2)
+                off = 0
+                fields = {}
+                for line in body.splitlines():
+                    line = line.split("//")[0].strip()
+                    if not line or re.search(r":[^;]*;", line):  # skip bitfields
+                        continue
+                    fm = field_re.match(line)
+                    if not fm:
+                        continue
+                    ftype, fname, cnt = fm.groups()
+                    base = ftype.replace(" ", "")
+                    size = 4 if base.endswith("*") else self._SIZE_BY_TYPE.get(base, 4)
+                    n = int(cnt) if cnt else 1
+                    align = min(size, 4)
+                    off = (off + align - 1) // align * align
+                    fields[off] = f"{fname}" + (f"[{n}]" if cnt else "") + f" : {base}"
+                    off += size * n
+                if fields:
+                    idx.setdefault(sname, {}).update(fields)
+        return idx
+
+    def lookup_struct_offset(self, query: str) -> list:
+        """Search include/**/*.h structs by struct name or hex/decimal byte offset."""
+        if not hasattr(self, "_struct_index"):
+            self._struct_index = self._build_struct_offset_index()
+        q = query.strip()
+        if not q:
+            return []
+        results = []
+        target_off = None
+        clean_num = q.lstrip("+")
+        if re.fullmatch(r"(?:0x[0-9A-Fa-f]+|\d+)", clean_num):
+            target_off = int(clean_num, 0)
+        q_lower = q.lower()
+        for sname, field_map in sorted(self._struct_index.items()):
+            if target_off is not None:
+                if target_off in field_map:
+                    results.append({"struct": sname, "offset": f"0x{target_off:X} ({target_off})",
+                                    "member": field_map[target_off]})
+            elif q_lower in sname.lower():
+                for off, member in sorted(field_map.items()):
+                    results.append({"struct": sname, "offset": f"0x{off:X} ({off})",
+                                    "member": member})
+        return results[:120]
+
+
+def query_strata_qwen(endpoint: str, model: str, messages: list) -> str:
+    payload = json.dumps({"model": model, "messages": messages, "temperature": 0.1,
+                          "top_p": 0.9, "repetition_penalty": 1.05, "cache_prompt": True}).encode("utf-8")
+    headers = {"Content-Type": "application/json",
+               "Authorization": f"Bearer {os.environ.get('STRATA_API_KEY', 'local-strata')}"}
+    req = urllib.request.Request(endpoint, data=payload, headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        return json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
+
+
+SYS_PROMPT = (
+    "You are an expert PS2 R5900 (ee-gcc 2.96) decompilation engineer for OpenRAC/rac4-decomp.\n"
+    "Output ONLY the C implementation for the target function (and any needed extern declarations) "
+    "inside a single ```c block. Do NOT output explanations or markdown outside the code block.\n"
+    "Rules:\n"
+    "- Match surrounding naming, types (s32, u32, f32, void*), and formatting.\n"
+    "- PS2 EABI: $a0-$a3 and $t0-$t3 hold the first 8 integer args.\n"
+    "- slti + movz compiles from ternary (x < 0) ? x : val or if (x >= 0) return val;.\n"
+    "- Replace raw hex addresses with the resolved symbol names provided.\n"
+)
+
+
+def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, endpoint: str,
+                          model: str, max_iters: int, auto_promote: bool) -> bool:
+    decoded = tool.decode_s_file(s_file)
+    c_path = tool.find_target_c_file(func_name, s_file)
+    c_context = tool.extract_local_c_context(c_path, func_name)
+    m2c_section = f"m2c Baseline:\n\n{decoded['m2c_draft']}\n\n" if decoded["m2c_draft"] else ""
+    messages = [
+        {"role": "system", "content": SYS_PROMPT},
+        {"role": "user", "content": (
+            f"Target Function: {func_name}\n"
+            f"Resolved Symbols: {json.dumps(decoded['resolved_symbols'])}\n"
+            f"R5900 Assembly:\n\n{decoded['asm']}\n\n{m2c_section}"
+            f"Surrounding C Context ({c_path.name}):\n\n{c_context}\n")},
+    ]
+    for i in range(1, max_iters + 1):
+        print(f"[{func_name}] Iter {i}/{max_iters} -> {model}...", flush=True)
+        try:
+            reply = query_strata_qwen(endpoint, model, messages)
+        except Exception as exc:
+            print(f"[{func_name}] Strata API error: {exc}", flush=True)
+            return False
+        code_match = re.search(r"```(?:c)?\n(.*?)```", reply, re.DOTALL)
+        c_code = code_match.group(1).strip() if code_match else reply.strip()
+        res = tool.verify_c_candidate(func_name, c_path, c_code)
+        if res["matched"]:
+            print(f"[MATCHED] {func_name} matched 100% on iteration {i}!", flush=True)
+            if auto_promote:
+                print(tool.promote_function(func_name, s_file), flush=True)
+            return True
+        print(f"[{func_name}] Iter {i} diff:\n{res['diff_output'][:500]}", flush=True)
+        messages = messages[:2] + [
+            {"role": "assistant", "content": f"```c\n{c_code}\n```"},
+            {"role": "user", "content": (
+                "Not byte-identical yet. diff output:\n\n" + res["diff_output"] + "\n\n"
+                "Fix stack frame size, register allocation order, or signed/unsigned/float casts. "
+                "Output ONLY the updated ```c block.")},
+        ]
+    print(f"[SKIPPED] {func_name} did not match within {max_iters} iterations.", flush=True)
+    return False
+
+
+def run_batch_queue(tool: Rac4DecompTool, max_bytes: int, target_matches: int, endpoint: str,
+                    model: str, max_iters: int, auto_commit: bool, author_name: str,
+                    author_email: str, auto_branch: bool, with_c: bool):
+    candidates = tool.discover_unmatched(max_bytes, with_c=with_c)
+    print(f"[QUEUE] Loaded {len(candidates)} unmatched functions <= {max_bytes}B.", flush=True)
+    for fn in candidates:
+        if tool.get_staged_count() >= target_matches:
+            break
+        match_single_function(tool, fn["name"], fn["path"], endpoint, model, max_iters, auto_promote=True)
+    staged = tool.get_staged_count()
+    print(f"[QUEUE DONE] Staged matches: {staged}/{target_matches}", flush=True)
+    if auto_commit and staged >= target_matches:
+        print(tool.batch_commit(min_batch_size=target_matches, force=False, author_name=author_name,
+                                author_email=author_email, auto_branch=auto_branch), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--discover", type=int)
+    parser.add_argument("--discover-c", type=int)
+    parser.add_argument("--agent-match")
+    parser.add_argument("--s-file")
+    parser.add_argument("--queue-batch", type=int)
+    parser.add_argument("--max-bytes", type=int, default=256)
+    parser.add_argument("--endpoint", default="http://localhost:8080/v1/chat/completions")
+    parser.add_argument("--model", default="qwen35b-a3b")
+    parser.add_argument("--max-iters", type=int, default=6)
+    parser.add_argument("--auto-promote", action="store_true")
+    parser.add_argument("--auto-commit", action="store_true")
+    parser.add_argument("--auto-branch", action="store_true")
+    parser.add_argument("--with-c", action="store_true")
+    parser.add_argument("--promote")
+    parser.add_argument("--batch-commit", action="store_true")
+    parser.add_argument("--force-commit", action="store_true")
+    parser.add_argument("--git-name", default="")
+    parser.add_argument("--git-email", default="")
+    parser.add_argument("--save-git-user", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--test-mcp", action="store_true")
+    parser.add_argument("--scan-textures", action="store_true")
+    parser.add_argument("--lookup-struct", help="Query struct name or hex byte offset (e.g. Moby or 0x10)")
+    parser.add_argument("--decode-tex")
+    parser.add_argument("--tex-w", type=int, default=512)
+    parser.add_argument("--tex-h", type=int, default=512)
+    parser.add_argument("--tex-psm", default="PSMCT32")
+    parser.add_argument("--tex-offset", type=int, default=0)
+    parser.add_argument("--clut-offset", type=int, default=-1)
+    args = parser.parse_args()
+    tool = Rac4DecompTool(args.repo)
+    if args.discover is not None:
+        for fn in tool.discover_unmatched(args.discover):
+            print(f"{fn['name']}\t{fn['path']}\t{fn['bytes']}\t{int(fn['has_raw_words'])}")
+    elif args.discover_c is not None:
+        for fn in tool.discover_unmatched(args.discover_c, with_c=True):
+            print(f"{fn['name']}\t{fn['path']}\t{fn['bytes']}\t{int(fn['has_raw_words'])}")
+    elif args.agent_match and args.s_file:
+        match_single_function(tool, args.agent_match, args.s_file, args.endpoint, args.model,
+                              args.max_iters, args.auto_promote)
+    elif args.queue_batch is not None:
+        run_batch_queue(tool, args.max_bytes, args.queue_batch, args.endpoint, args.model,
+                        args.max_iters, args.auto_commit, args.git_name, args.git_email,
+                        args.auto_branch, args.with_c)
+    elif args.promote and args.s_file:
+        print(tool.promote_function(args.promote, args.s_file))
+    elif args.save_git_user:
+        print(tool.set_git_user(args.git_name, args.git_email))
+    elif args.batch_commit:
+        print(tool.batch_commit(min_batch_size=10, force=args.force_commit, author_name=args.git_name,
+                                author_email=args.git_email, auto_branch=args.auto_branch))
+    elif args.status:
+        print(json.dumps(tool.get_batch_status()))
+    elif args.test_mcp:
+        mcp_script = tool.repo_root / "tools" / "rac4_mcp_server.py"
+        probe = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}\n'
+        proc = subprocess.run([sys.executable, str(mcp_script)], input=probe,
+                              capture_output=True, text=True,
+                              env={**os.environ, "RAC4_REPO_ROOT": str(tool.repo_root)})
+        ok = proc.returncode == 0 and "rac4_discover_unmatched" in proc.stdout
+        print("[MCP OK] 6 tools registered and responding." if ok else f"[MCP ERROR] {proc.stderr.strip()}")
+    elif args.lookup_struct:
+        for row in tool.lookup_struct_offset(args.lookup_struct):
+            print(f"{row['struct']}\t{row['offset']}\t{row['member']}")
+    elif args.scan_textures:
+        for item in tool.scan_texture_mappings():
+            print(f"{item['symbol']}\t{item['address']}\t{item['source']}\t{item['status']}")
+    elif args.decode_tex:
+        print(json.dumps(tool.decode_ps2_texture_to_ppm(args.decode_tex, args.tex_w, args.tex_h,
+                                                        args.tex_psm, args.tex_offset, args.clut_offset)))

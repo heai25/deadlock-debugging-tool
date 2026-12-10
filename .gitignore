@@ -89,3 +89,11 @@ private/
 
 # CodeGraph's local index (rebuilt on demand by `codegraph index`)
 .codegraph/
+
+# Decomp agent local state (claims/locks shared with the ImGui overlay)
+.decomp_claims.json
+.decomp_claims.lock
+rac4_decomp_agent.log
+tools/__pycache__/
+build/tex_preview/
+mcp_servers.json
