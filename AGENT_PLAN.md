@@ -58,3 +58,25 @@ Workbench Agent tab.
 - Never commit game data, disassembly, build output or proprietary tools.
 - Claims/locks, tex previews and pycache are gitignored.
 - One open match PR per contributor; clustered commits of 10+ functions.
+
+## Grounded fact sheet (decode / prompt contract)
+
+`decode_s_file()` and `--inspect-func` build a grounded fact sheet that every
+agent prompt must use deterministically:
+
+1. **Compiler profile** (`compiler_profile`): respect @ee296 vs SN ProDG
+   idioms; do not alter compiler markers unless proven required.
+2. **Caller signatures** (`caller_signatures`): infer exact parameter and
+   return types from matched C callers and `$a0-$a3` / `$t0-$t3` call-site
+   setup.
+3. **.rodata constants** (`rodata_constants`): use the exact IEEE-754 float
+   fractions (1.0f / 60.0f, 0.5f, M_PI) and decoded ASCII strings rather than
+   rounded decimals.
+4. **Jump tables** (`jump_tables`): whenever non-empty, emit a structured
+   switch with the exact case_count (0 .. N-1).
+5. **Structs & exemplars** (`inferred_structs` + `matched_exemplars`): cast
+   pointer arguments to the highest-scoring struct and mirror the struct
+   member syntax from the matched exemplars.
+6. **Diff classifier** (`classify_mips_diff`): on any retry, apply the exact
+   ee-gcc stack, register-order, width (s32/u32) or branch-polarity
+   transformation it returns from the diff listing.

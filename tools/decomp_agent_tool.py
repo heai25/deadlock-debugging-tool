@@ -184,11 +184,17 @@ class Rac4DecompTool:
                             if bad < len(words) // 2:
                                 disasm = got
                                 break
+        if not hasattr(self, "_symbol_sizes"):
+            self._symbol_sizes = self._build_symbol_size_map()
+        func_name = s_path.stem
         resolved = {}
         for addr_hex in re.findall(r"0x([0-9a-fA-F]{6,8})", disasm):
             addr = int(addr_hex, 16)
             if addr in self.symbol_map:
-                resolved[f"0x{addr:08X}"] = self.symbol_map[addr]
+                sz = self._symbol_sizes.get(addr)
+                sz_note = f" (est. {sz} bytes)" if sz else ""
+                resolved[f"0x{addr:08X}"] = f"{self.symbol_map[addr]}{sz_note}"
+        c_path = self.find_target_c_file(func_name, rel_path)
         m2c_bin = shutil.which("m2c") or shutil.which("m2c.py")
         m2c_draft = ""
         if m2c_bin:
@@ -196,7 +202,17 @@ class Rac4DecompTool:
                                   capture_output=True, text=True)
             if proc.returncode == 0:
                 m2c_draft = proc.stdout.strip()
-        return {"asm": disasm, "resolved_symbols": resolved, "m2c_draft": m2c_draft}
+        return {
+            "asm": disasm,
+            "compiler_profile": self.detect_compiler_profile(disasm, c_path),
+            "resolved_symbols": resolved,
+            "rodata_constants": self.extract_rodata_constants(disasm, func_name),
+            "jump_tables": self.detect_jump_tables(disasm),
+            "caller_signatures": self.find_caller_signatures(func_name),
+            "inferred_structs": self.infer_struct_candidates(disasm),
+            "matched_exemplars": self.find_matched_exemplars(disasm),
+            "m2c_draft": m2c_draft,
+        }
 
     def find_target_c_file(self, func_name: str, s_file_rel: str) -> Path:
         if s_file_rel.endswith(".c"):
@@ -545,6 +561,228 @@ class Rac4DecompTool:
         return "\n".join(f"{i * 4:04X}  {dis(w)}"
                          for i, (w,) in enumerate(_st.iter_unpack("<I", blob)))
 
+    # ---- Static-analysis fact sheet (grounded hints for the agent prompt) ----
+
+    def _build_symbol_size_map(self) -> dict:
+        """Infers byte sizes of globals/functions from address gaps in symbol_addrs.txt."""
+        sorted_addrs = sorted(self.symbol_map.keys())
+        sizes = {}
+        for idx, addr in enumerate(sorted_addrs):
+            if idx + 1 < len(sorted_addrs):
+                gap = sorted_addrs[idx + 1] - addr
+                if 0 < gap <= 0x10000:
+                    sizes[addr] = gap
+        return sizes
+
+    def _find_baserom_elf(self, func_name: str = ""):
+        """ELF to read .rodata/constants from: the level ELF for func_LNN_*,
+        else the main image, else any ELF under baserom/."""
+        baserom = self.repo_root / "baserom"
+        if not baserom.exists():
+            return None
+        m = re.match(r"func_L(\d\d)_", func_name)
+        if m:
+            lvl = sorted(baserom.glob("pal/levels/%s_*.elf" % m.group(1)))
+            if lvl:
+                return lvl[0]
+        for candidate in [baserom / "pal" / "main.elf", baserom / "ntsc" / "main.elf",
+                          baserom / "SCUS_974.65.elf", baserom / "SCES_532.85.elf"]:
+            if candidate.exists():
+                return candidate
+        elfs = sorted(baserom.rglob("*.elf"))
+        return elfs[0] if elfs else None
+
+    def _read_elf_vaddr(self, vaddr: int, size: int, func_name: str = ""):
+        """Reads `size` bytes from an ELF virtual address via PT_LOAD headers.
+        Returns (le_bytes, be_words_sane_hint) as raw file bytes."""
+        elf_path = self._find_baserom_elf(func_name)
+        if not elf_path:
+            return None
+        data = elf_path.read_bytes()
+        if len(data) < 0x34 or data[:4] != b"\x7fELF":
+            return None
+        endian = "<" if data[5] == 1 else ">"
+        e_phoff, = struct.unpack_from(endian + "I", data, 0x1C)
+        e_phentsize, e_phnum = struct.unpack_from(endian + "HH", data, 0x2A)
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if off + 32 > len(data):
+                break
+            p_type, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_flags, _p_align = \
+                struct.unpack_from(endian + "IIIIIIII", data, off)
+            if p_type == 1 and p_vaddr <= vaddr < (p_vaddr + p_filesz):
+                file_off = p_offset + (vaddr - p_vaddr)
+                if file_off + size <= len(data):
+                    return data[file_off:file_off + size]
+        return None
+
+    _KNOWN_FRACTIONS = {
+        0x3C888889: "1.0f / 60.0f", 0x3D088889: "1.0f / 30.0f",
+        0x3F000000: "0.5f", 0x3F800000: "1.0f", 0xBF800000: "-1.0f",
+        0x40000000: "2.0f", 0x40490FDB: "3.1415927f (M_PI)",
+        0x3C8EFA35: "0.017453292f (DEG2RAD)", 0x42652EE1: "57.29578f (RAD2DEG)",
+    }
+
+    def extract_rodata_constants(self, disasm: str, func_name: str = "") -> dict:
+        """Resolves lui+load/addiu .rodata addresses into IEEE-754 floats and
+        ASCII string literals. Section words are LE-stored in these dumps, but
+        a read that is not a sane float under LE falls back to BE."""
+        constants = {}
+        lui_regs = {}
+        for line in disasm.splitlines():
+            m_lui = re.search(r"\blui\s+\$([a-z0-9]+),\s*(0x[0-9A-Fa-f]+|\d+)", line)
+            if m_lui:
+                lui_regs[m_lui.group(1)] = int(m_lui.group(2), 0) << 16
+                continue
+            m_mem = re.search(
+                r"\b(lwc1|ldc1|addiu|lw|lhu|lbu)\s+\$([a-z0-9]+),\s*(-?0x[0-9A-Fa-f]+|-?\d+)\(\$([a-z0-9]+)\)",
+                line)
+            if not m_mem:
+                continue
+            op, _dst, imm_str, base_reg = m_mem.groups()
+            if base_reg not in lui_regs:
+                continue
+            imm = int(imm_str, 0)
+            if imm >= 0x8000:
+                imm -= 0x10000
+            vaddr = (lui_regs[base_reg] + imm) & 0xFFFFFFFF
+            key = f"0x{vaddr:08X}"
+            if key in constants:
+                continue
+            if op in ("lwc1", "ldc1"):
+                raw = self._read_elf_vaddr(vaddr, 8 if op == "ldc1" else 4, func_name)
+                if not raw:
+                    continue
+                if op == "ldc1":
+                    le, = struct.unpack_from("<d", raw)
+                    constants[key] = f"f64: {le:.15g}"
+                    continue
+                le_u, = struct.unpack_from("<I", raw)
+                le_f, = struct.unpack_from("<f", raw)
+                be_u, = struct.unpack_from(">I", raw)
+                be_f, = struct.unpack_from(">f", raw)
+                sane_le = le_f == le_f and abs(le_f) < 1e30
+                if sane_le:
+                    u, f = le_u, le_f
+                else:
+                    u, f = be_u, be_f
+                frac = f" ({self._KNOWN_FRACTIONS[u]})" if u in self._KNOWN_FRACTIONS else ""
+                constants[key] = f"f32: {f:.9g}f [0x{u:08X}]{frac}"
+            elif op == "addiu":
+                raw = self._read_elf_vaddr(vaddr, 48, func_name)
+                if raw and 32 <= raw[0] < 127:
+                    s_end = raw.find(b"\x00")
+                    if 1 <= s_end <= 44:
+                        constants[key] = f'str: "{raw[:s_end].decode("ascii", errors="ignore")}"'
+        return constants
+
+    def detect_jump_tables(self, disasm: str) -> list:
+        """Detects indirect register jumps (jr $reg != $ra) and counts switch
+        cases from the preceding sltiu bounds check."""
+        tables = []
+        lines = disasm.splitlines()
+        for idx, line in enumerate(lines):
+            m_jr = re.search(r"\bjr\s+\$(?!ra\b)([a-z0-9]+)", line)
+            if not m_jr:
+                continue
+            window = "\n".join(lines[max(0, idx - 15):idx + 1])
+            m_cases = re.search(r"\bsltiu\s+\$[a-z0-9]+,\s*\$[a-z0-9]+,\s*(0x[0-9A-Fa-f]+|\d+)", window)
+            case_count = int(m_cases.group(1), 0) if m_cases else None
+            tables.append({
+                "jump_reg": f"${m_jr.group(1)}",
+                "case_count": case_count,
+                "hint": f"use a C switch with {case_count} cases (0..{case_count - 1})"
+                if case_count else "use a C switch",
+            })
+        return tables
+
+    def find_caller_signatures(self, func_name: str, max_callers: int = 4) -> list:
+        """Matched C callers first (type fidelity), then asm call sites."""
+        callers = []
+        src_dir = self.repo_root / "src"
+        if src_dir.exists():
+            c_call_re = re.compile(rf"\b{re.escape(func_name)}\s*\(([^;{{}}]+)\)")
+            for c_file in sorted(src_dir.rglob("*.c")):
+                text = c_file.read_text(encoding="utf-8", errors="ignore")
+                if "INCLUDE_ASM" in text:
+                    continue
+                for m in c_call_re.finditer(text):
+                    callers.append({"caller": str(c_file.relative_to(self.repo_root)),
+                                    "kind": "matched_c",
+                                    "call_expr": f"{func_name}({m.group(1).strip()})"})
+                    if len(callers) >= max_callers:
+                        return callers
+        for search_dir in [self.repo_root / "asm", self.repo_root / "nonmatching"]:
+            if not search_dir.exists():
+                continue
+            for s_file in sorted(search_dir.rglob("*.s")):
+                lines = s_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                for idx, line in enumerate(lines):
+                    if re.search(rf"\bjal\s+{re.escape(func_name)}\b", line):
+                        arg_setup = [l.strip() for l in lines[max(0, idx - 8):idx + 2]
+                                     if re.search(r"\$(a[0-3]|t[0-3]|f1[2-5])\b", l)]
+                        callers.append({"caller": s_file.stem, "kind": "asm_callsite",
+                                        "arg_setup": arg_setup[-5:]})
+                        if len(callers) >= max_callers:
+                            return callers
+        return callers
+
+    def detect_compiler_profile(self, disasm: str, c_path) -> str:
+        """@ee296 vs SN ProDG from the file marker first, then prologue ops."""
+        if c_path is not None and Path(c_path).exists():
+            head = Path(c_path).read_text(encoding="utf-8", errors="ignore")[:600]
+            if "@ee296" in head:
+                return "ee296 (@ee296 marker found in target .c file)"
+        if re.search(r"\b(sq|lq|sd|ld)\s+\$(ra|s[0-7]),", disasm) or re.search(r"\b(movz|movn)\b", disasm):
+            return "ee296 (64/128-bit stack saves or conditional move opcodes detected)"
+        return "SN ProDG (standard 32-bit sw stack prologue)"
+
+    def infer_struct_candidates(self, disasm: str, top_k: int = 3) -> list:
+        """Structs in include/**/*.h whose field offsets cover the load offsets
+        observed from a base register (lw $v1, 0x10($a0) etc.)."""
+        if not hasattr(self, "_struct_index"):
+            self._struct_index = self._build_struct_offset_index()
+        pairs = re.findall(
+            r"\b(?:lw|lwc1|lh|lhu|lb|lbu|sw|swc1|sh|sb|addiu)\s+\$[a-z0-9]+,\s*"
+            r"(-?0x[0-9A-Fa-f]+|-?\d+)\(\s*\$([a-z0-9]+)\s*\)", disasm)
+        by_base = {}
+        for off_s, reg in pairs:
+            off = int(off_s, 0)
+            if 0 <= off < 0x400:
+                by_base.setdefault(reg, set()).add(off)
+        out = []
+        for sname, fmap in self._struct_index.items():
+            offs = set(fmap.keys())
+            best = 0
+            for obs in by_base.values():
+                hits = len(obs & offs)
+                if hits >= 2 and hits / max(len(obs), 1) >= 0.8:
+                    best = max(best, hits)
+            if best >= 2:
+                out.append((best, sname))
+        out.sort(key=lambda x: (-x[0], x[1]))
+        return [{"struct": s, "score": n} for n, s in out[:top_k]]
+
+    @staticmethod
+    def classify_mips_diff(diff_text: str) -> list:
+        """Heuristic rewrite directives from a verify_pal diff listing."""
+        dirs = []
+        for line in diff_text.splitlines():
+            m = re.match(r"\s*(0x[0-9A-Fa-f]+)\s+(\S+)\s+(\S+),\s*(\S+),\s*(\S+)\s*\|\s*(\S+)\s+(\S+),\s*(\S+),\s*(\S+)", line)
+            if not m:
+                continue
+            off, mn1, d1, s1, s2, mn2, d2, t1, t2 = m.groups()
+            if mn1 == mn2 and d1 == d2 and {s1, s2} == {t1, t2} and s1 != t1:
+                dirs.append(f"{off}: flip operand order of {mn1}; reorder the C expression so "
+                            f"retail's first source is born first")
+            elif mn1 == mn2 and d1 != d2:
+                dirs.append(f"{off}: dest register differs ({d1} vs {d2}); adjust variable "
+                            f"live ranges / spill placement")
+            else:
+                dirs.append(f"{off}: instruction differs ({mn1} vs {mn2}); recheck type/width "
+                            f"or branch polarity")
+        return dirs
+
     # ---- Live struct-offset / header inspector (include/**/*.h) ----
 
     _SIZE_BY_TYPE = {
@@ -651,18 +889,28 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
     c_path = tool.find_target_c_file(func_name, s_file)
     c_context = tool.extract_local_c_context(c_path, func_name)
     m2c_section = f"m2c Baseline:\n\n{decoded['m2c_draft']}\n\n" if decoded["m2c_draft"] else ""
-    exemplars = tool.find_matched_exemplars(decoded["asm"])
     exemplar_text = "\n\n".join(
         f"// Matched Exemplar ({ex['file']}) - shares {ex['shared_symbols']}:\n{ex['code']}"
-        for ex in exemplars
-    ) or "(none found)"
+        for ex in decoded.get("matched_exemplars", [])
+    )
+    fact_sheet = json.dumps(
+        {
+            "compiler_profile": decoded["compiler_profile"],
+            "resolved_symbols": decoded["resolved_symbols"],
+            "rodata_constants": decoded["rodata_constants"],
+            "jump_tables": decoded["jump_tables"],
+            "caller_signatures": decoded["caller_signatures"],
+            "inferred_structs": decoded["inferred_structs"],
+        },
+        indent=2,
+    )
     messages = [
         {"role": "system", "content": SYS_PROMPT},
         {"role": "user", "content": (
             f"Target Function: {func_name}\n"
-            f"Resolved Symbols: {json.dumps(decoded['resolved_symbols'])}\n"
+            f"Grounded Static-Analysis Fact Sheet:\n\n{fact_sheet}\n\n"
             f"R5900 Assembly:\n\n{decoded['asm']}\n\n{m2c_section}"
-            f"Matched Exemplars (byte-exact C from this repo; copy their idioms):\n\n{exemplar_text}\n\n"
+            f"Matched Repo Exemplars (byte-exact C; copy their idioms):\n\n{exemplar_text or '(none found)'}\n\n"
             f"Surrounding C Context ({c_path.name}):\n\n{c_context}\n")},
     ]
     for i in range(1, max_iters + 1):
@@ -735,6 +983,8 @@ if __name__ == "__main__":
     parser.add_argument("--scan-textures", action="store_true")
     parser.add_argument("--lookup-struct", help="Query struct name or hex byte offset (e.g. Moby or 0x10)")
     parser.add_argument("--exemplars", help="Show the matched exemplars the agent prompt would inject for FUNC")
+    parser.add_argument("--inspect-func", help="Print FUNC's full grounded fact sheet (retail disasm) as JSON")
+    parser.add_argument("--inspect-func", help="Print FUNC's full grounded fact sheet (retail disasm) as JSON")
     parser.add_argument("--decode-tex")
     parser.add_argument("--tex-w", type=int, default=512)
     parser.add_argument("--tex-h", type=int, default=512)
@@ -784,6 +1034,54 @@ if __name__ == "__main__":
             print(f"== {ex['file']}  shares {ex['shared_symbols']}")
             print(ex["code"])
             print()
+    elif args.inspect_func:
+        asm = tool.retail_disasm(args.inspect_func)
+        if not asm:
+            print(f"(no PAL place / disassembly for {args.inspect_func})")
+        else:
+            c_path = next(iter(sorted((tool.repo_root / "nonmatching").rglob(args.inspect_func + ".c"))), None)
+            resolved = {}
+            sizes = tool._build_symbol_size_map()
+            for addr_hex in re.findall(r"0x([0-9a-fA-F]{6,8})", asm):
+                addr = int(addr_hex, 16)
+                if addr in tool.symbol_map:
+                    sz = sizes.get(addr)
+                    resolved[f"0x{addr:08X}"] = tool.symbol_map[addr] + (f" (est. {sz} bytes)" if sz else "")
+            print(json.dumps({
+                "compiler_profile": tool.detect_compiler_profile(asm, c_path),
+                "resolved_symbols": resolved,
+                "rodata_constants": tool.extract_rodata_constants(asm, args.inspect_func),
+                "jump_tables": tool.detect_jump_tables(asm),
+                "caller_signatures": tool.find_caller_signatures(args.inspect_func),
+                "inferred_structs": tool.infer_struct_candidates(asm),
+                "matched_exemplars": [e["file"] for e in tool.find_matched_exemplars(asm)],
+            }, indent=2))
+    elif args.inspect_func:
+        asm = tool.retail_disasm(args.inspect_func)
+        if not asm:
+            print(f"(no PAL place / disassembly for {args.inspect_func})")
+        else:
+            c_path = None
+            near = sorted((tool.repo_root / "nonmatching").rglob(args.inspect_func + ".c"))
+            if near:
+                c_path = near[0]
+            resolved = {}
+            if not hasattr(tool, "_symbol_sizes"):
+                tool._symbol_sizes = tool._build_symbol_size_map()
+            for addr_hex in re.findall(r"0x([0-9a-fA-F]{6,8})", asm):
+                addr = int(addr_hex, 16)
+                if addr in tool.symbol_map:
+                    sz = tool._symbol_sizes.get(addr)
+                    resolved[f"0x{addr:08X}"] = f"{tool.symbol_map[addr]}" + (f" (est. {sz} bytes)" if sz else "")
+            print(json.dumps({
+                "compiler_profile": tool.detect_compiler_profile(asm, c_path),
+                "resolved_symbols": resolved,
+                "rodata_constants": tool.extract_rodata_constants(asm, args.inspect_func),
+                "jump_tables": tool.detect_jump_tables(asm),
+                "caller_signatures": tool.find_caller_signatures(args.inspect_func),
+                "inferred_structs": tool.infer_struct_candidates(asm),
+                "matched_exemplars": [ex["file"] for ex in tool.find_matched_exemplars(asm)],
+            }, indent=2))
     elif args.scan_textures:
         for item in tool.scan_texture_mappings():
             print(f"{item['symbol']}\t{item['address']}\t{item['source']}\t{item['status']}")
