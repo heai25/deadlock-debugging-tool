@@ -521,6 +521,30 @@ class Rac4DecompTool:
         exemplars.sort(key=lambda x: (-len(x["shared_symbols"]), len(x["code"])))
         return exemplars[:top_k]
 
+    def retail_disasm(self, name: str) -> str:
+        """R5900 disassembly of NAME's retail bytes: PAL place from map.tsv,
+        LE-stored words decoded with rabbitizer. '' when there is no place."""
+        place = self.pal_place(name)
+        if place is None:
+            return ""
+        lvl, addr, size = place
+        elf = self._baserom_level_elf(lvl)
+        if elf is None:
+            return ""
+        import rabbitizer
+        import struct as _st
+        from elftools.elf.elffile import ELFFile
+        with open(elf, "rb") as fh:
+            ef = ELFFile(fh)
+            for s in ef.iter_sections():
+                if s.name == ".text":
+                    a, off = s.header.sh_addr, s.header.sh_offset
+                    fh.seek(off + (addr - a))
+                    blob = fh.read(size)
+        dis = lambda w: rabbitizer.Instruction(w, 0, category=rabbitizer.InstrCategory.R5900).disassemble()
+        return "\n".join(f"{i * 4:04X}  {dis(w)}"
+                         for i, (w,) in enumerate(_st.iter_unpack("<I", blob)))
+
     # ---- Live struct-offset / header inspector (include/**/*.h) ----
 
     _SIZE_BY_TYPE = {
@@ -710,6 +734,7 @@ if __name__ == "__main__":
     parser.add_argument("--test-mcp", action="store_true")
     parser.add_argument("--scan-textures", action="store_true")
     parser.add_argument("--lookup-struct", help="Query struct name or hex byte offset (e.g. Moby or 0x10)")
+    parser.add_argument("--exemplars", help="Show the matched exemplars the agent prompt would inject for FUNC")
     parser.add_argument("--decode-tex")
     parser.add_argument("--tex-w", type=int, default=512)
     parser.add_argument("--tex-h", type=int, default=512)
@@ -751,6 +776,14 @@ if __name__ == "__main__":
     elif args.lookup_struct:
         for row in tool.lookup_struct_offset(args.lookup_struct):
             print(f"{row['struct']}\t{row['offset']}\t{row['member']}")
+    elif args.exemplars:
+        asm = tool.retail_disasm(args.exemplars)
+        if not asm:
+            print(f"(no PAL place / disassembly for {args.exemplars})")
+        for ex in tool.find_matched_exemplars(asm):
+            print(f"== {ex['file']}  shares {ex['shared_symbols']}")
+            print(ex["code"])
+            print()
     elif args.scan_textures:
         for item in tool.scan_texture_mappings():
             print(f"{item['symbol']}\t{item['address']}\t{item['source']}\t{item['status']}")
