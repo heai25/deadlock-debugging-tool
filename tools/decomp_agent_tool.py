@@ -470,7 +470,11 @@ class Rac4DecompTool:
         if 0 < pad <= 12 and not any(want[len(code):]):
             want = want[:len(code)]
         if len(code) != len(want):
-            return {"matched": False, "diff_output": f"SIZE ours {len(code)} / retail {len(want)}"}
+            ni, nr = len(code) // 4, len(want) // 4
+            return {"matched": False, "diff_output":
+                    f"SIZE ours {len(code)} / retail {len(want)} -> ours {ni} instrs, "
+                    f"retail {nr} instrs ({nr - ni:+d}); a delta means a missing or extra "
+                    "branch/save - recount basic blocks before touching anything else"}
         ours, theirs = retail.fields(code, masks, start), retail.fields(want, masks, start)
         diff = sum(((a >> s) & 0xFF) != ((b >> s) & 0xFF)
                    for a, b in zip(ours, theirs) for s in (0, 8, 16, 24))
@@ -490,6 +494,32 @@ class Rac4DecompTool:
                 out.append("    ...")
                 break
         return {"matched": False, "diff_output": f"BYTES {diff}/{len(want)}\n" + "\n".join(out)}
+
+    # ---- Dynamic few-shot: matched exemplars for the agent prompt ----
+
+    def find_matched_exemplars(self, disasm: str, top_k: int = 2) -> list:
+        """Already-matched C files in src/ that share jal targets, data symbols
+        (D_*) or function tokens with DISASM. One byte-exact exemplar from the
+        same translation unit solves operand order / spill idioms that guessing
+        cannot (the func_L01_00570278 case). Only matched files are learned
+        from: INCLUDE_ASM / nonmatching markers exclude the rest."""
+        keywords = set(re.findall(r"\bjal\s+([A-Za-z0-9_]+)", disasm))
+        keywords |= set(re.findall(r"\b(D_[0-9A-Fa-f]{6,8})\b", disasm))
+        keywords |= set(re.findall(r"\b(func_(?:L\d\d_)?[0-9A-Fa-f]{8})\b", disasm))
+        keywords = {k for k in keywords if k and not k.startswith("func_8000")}
+        if not keywords:
+            return []
+        exemplars = []
+        for c_file in sorted((self.repo_root / "src").rglob("*.c")):
+            text = c_file.read_text(encoding="utf-8", errors="ignore")
+            if "INCLUDE_ASM" in text or "NONMATCHING" in text or "Not matching yet" in text:
+                continue
+            hits = [kw for kw in sorted(keywords) if re.search(rf"\b{re.escape(kw)}\b", text)]
+            if hits and 150 <= len(text) <= 4500:
+                exemplars.append({"file": str(c_file.relative_to(self.repo_root)),
+                                  "shared_symbols": hits, "code": text.strip()})
+        exemplars.sort(key=lambda x: (-len(x["shared_symbols"]), len(x["code"])))
+        return exemplars[:top_k]
 
     # ---- Live struct-offset / header inspector (include/**/*.h) ----
 
@@ -575,13 +605,19 @@ def query_strata_qwen(endpoint: str, model: str, messages: list) -> str:
 
 SYS_PROMPT = (
     "You are an expert PS2 R5900 (ee-gcc 2.96) decompilation engineer for OpenRAC/rac4-decomp.\n"
-    "Output ONLY the C implementation for the target function (and any needed extern declarations) "
-    "inside a single ```c block. Do NOT output explanations or markdown outside the code block.\n"
-    "Rules:\n"
-    "- Match surrounding naming, types (s32, u32, f32, void*), and formatting.\n"
-    "- PS2 EABI: $a0-$a3 and $t0-$t3 hold the first 8 integer args.\n"
-    "- slti + movz compiles from ternary (x < 0) ? x : val or if (x >= 0) return val;.\n"
-    "- Replace raw hex addresses with the resolved symbol names provided.\n"
+    "First, output a concise <derivation> block proving:\n"
+    "  1. CFG & Basic Blocks: every label/branch/jump target accounted for as structured control\n"
+    "     flow, so the instruction count matches retail (SIZE gaps are dropped branches/saves).\n"
+    "  2. Callee-saved registers: every $s0-$s7 stored in the prologue mapped 1-to-1 to a named\n"
+    "     C local that stays live across a `jal` (or under register pressure).\n"
+    "  3. Types & widths: lb/lh/lw -> s8/s16/s32, lbu/lhu/lwu -> u8/u16/u32; sll-by-2 + addu ->\n"
+    "     array indexing; lui+addiu to a global -> the resolved symbol name, never raw hex.\n"
+    "  4. Compiler target: apply the idioms of the file's cflags marker (@ee296 explicit temps +\n"
+    "     slti/movz; SN ProDG inline struct dereferences).\n"
+    "Then output ONLY the complete, compilable C code inside a single ```c block.\n"
+    "Follow the exact struct accessors and idioms shown in the Matched Exemplars.\n"
+    "PS2 EABI: $a0-$a3 and $t0-$t3 hold the first 8 integer args; slti + movz compiles from\n"
+    "ternary (x < 0) ? x : val or if (x >= 0) return val;.\n"
 )
 
 
@@ -591,12 +627,18 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
     c_path = tool.find_target_c_file(func_name, s_file)
     c_context = tool.extract_local_c_context(c_path, func_name)
     m2c_section = f"m2c Baseline:\n\n{decoded['m2c_draft']}\n\n" if decoded["m2c_draft"] else ""
+    exemplars = tool.find_matched_exemplars(decoded["asm"])
+    exemplar_text = "\n\n".join(
+        f"// Matched Exemplar ({ex['file']}) - shares {ex['shared_symbols']}:\n{ex['code']}"
+        for ex in exemplars
+    ) or "(none found)"
     messages = [
         {"role": "system", "content": SYS_PROMPT},
         {"role": "user", "content": (
             f"Target Function: {func_name}\n"
             f"Resolved Symbols: {json.dumps(decoded['resolved_symbols'])}\n"
             f"R5900 Assembly:\n\n{decoded['asm']}\n\n{m2c_section}"
+            f"Matched Exemplars (byte-exact C from this repo; copy their idioms):\n\n{exemplar_text}\n\n"
             f"Surrounding C Context ({c_path.name}):\n\n{c_context}\n")},
     ]
     for i in range(1, max_iters + 1):
