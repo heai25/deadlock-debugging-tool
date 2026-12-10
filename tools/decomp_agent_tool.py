@@ -135,6 +135,8 @@ class Rac4DecompTool:
                     results.append({"name": f.stem, "path": str(f.relative_to(self.repo_root)),
                                     "bytes": byte_size, "has_raw_words": len(words) > 0})
             elif with_c and f.suffix == ".c":
+                if self.map_status(f.stem) == "match":
+                    continue  # already matched upstream; the nonmatching draft is stale
                 head = f.read_text(encoding="utf-8", errors="ignore")[:400]
                 m = re.search(r"BYTES\s+\d+/(\d+)", head)
                 if m and int(m.group(1)) <= max_bytes:
@@ -367,6 +369,17 @@ class Rac4DecompTool:
 
 
     # ---- PAL-aware verification (config/pal/map.tsv places) ----
+
+    def map_status(self, name: str) -> str:
+        """config/pal/map.tsv status for NAME (match/differs/near/none, '' if absent)."""
+        m = self.repo_root / "config" / "pal" / "map.tsv"
+        if not m.exists():
+            return ""
+        for line in m.read_text(encoding="utf-8", errors="ignore").splitlines():
+            c = line.split("\t")
+            if c and c[0] == name:
+                return c[2] if len(c) > 2 else ""
+        return ""
 
     def pal_place(self, name: str):
         """(level number, text address, size) from config/pal/map.tsv, or None.
