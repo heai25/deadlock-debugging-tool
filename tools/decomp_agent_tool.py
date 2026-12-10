@@ -227,8 +227,11 @@ class Rac4DecompTool:
         return original + "\n\n" + new_func_code.strip() + "\n"
 
     def verify_c_candidate(self, func_name: str, c_path: Path, candidate_code: str) -> dict:
-        """Byte-for-byte check with the repo's try_func pipeline (compiles with
-        the repo toolchain and compares retail bytes); diff.py as fallback."""
+        """Byte-for-byte check: PAL place via map.tsv when the function has one
+        (the US catalogue's address is wrong for PAL retail), else the repo's
+        try_func pipeline; diff.py as fallback."""
+        if self.pal_place(func_name) is not None:
+            return self.verify_pal(func_name, candidate_code)
         backup = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
         c_path.parent.mkdir(parents=True, exist_ok=True)
         c_path.write_text(self.apply_c_replacement(c_path, func_name, candidate_code), encoding="utf-8")
@@ -362,6 +365,118 @@ class Rac4DecompTool:
         return {"ok": True, "preview_path": str(out_ppm.relative_to(self.repo_root)),
                 "psm": psm, "dimensions": f"{width}x{height}"}
 
+
+    # ---- PAL-aware verification (config/pal/map.tsv places) ----
+
+    def pal_place(self, name: str):
+        """(level number, text address, size) from config/pal/map.tsv, or None.
+        The US catalogue (what tools/layout.py reads) has the wrong address for
+        PAL retail bytes; map.tsv carries the PAL place per function."""
+        m = self.repo_root / "config" / "pal" / "map.tsv"
+        if not m.exists():
+            return None
+        for line in m.read_text(encoding="utf-8", errors="ignore").splitlines():
+            cols = line.split("\t")
+            if not cols or cols[0] != name:
+                continue
+            for field in cols[4:]:
+                for part in field.split(","):
+                    mm = re.match(r"level_(\d\d):\.text:([0-9A-Fa-f]+):([0-9A-Fa-f]+)$", part.strip())
+                    if mm:
+                        # address is hex; the size field is decimal in map.tsv
+                        try:
+                            size = int(mm.group(3), 10)
+                        except ValueError:
+                            size = int(mm.group(3), 16)
+                        return (int(mm.group(1)), int(mm.group(2), 16), size)
+        return None
+
+    def _baserom_level_elf(self, lvl: int):
+        import glob
+        cands = sorted(glob.glob(str(self.repo_root / "baserom" / "pal" / "levels" / f"{lvl:02d}_*.elf")))
+        return Path(cands[0]) if cands else None
+
+    def verify_pal(self, func_name: str, candidate_code: str) -> dict:
+        """Compile the candidate and compare against the PAL retail bytes at its
+        map.tsv place, with the same relocation masking as tools/try_func.py."""
+        place = self.pal_place(func_name)
+        if place is None:
+            return {"matched": False, "diff_output": f"no PAL place for {func_name}"}
+        lvl, addr, size = place
+        elf_path = self._baserom_level_elf(lvl)
+        if elf_path is None:
+            return {"matched": False, "diff_output": f"no baserom ELF for level {lvl:02d}"}
+        import retail
+        from elftools.elf.elffile import ELFFile
+        work = self.repo_root / "build" / "try" / func_name
+        work.mkdir(parents=True, exist_ok=True)
+        text = candidate_code
+        if '#include "common.h"' not in text:
+            lines = text.splitlines()
+            at = 1 if lines and lines[0].startswith("/* cflags:") else 0
+            text = "\n".join(lines[:at] + ['#include "common.h"', ""] + lines[at:]) + "\n"
+        src = work / "pal_candidate.c"
+        src.write_text(text, encoding="utf-8")
+        head = text.splitlines()[0] if text.splitlines() else ""
+        fm = re.match(r"/\* cflags: (.*) \*/", head)
+        flag_list = fm.group(1).split() if fm else ["-O2", "-G8"]
+        obj = work / "pal_candidate.o"
+        obj.unlink(missing_ok=True)
+        log = work / "pal_compile.log"
+        sh = work / "pal_compile.sh"
+        rel = lambda p: Path(p).relative_to(self.repo_root).as_posix()
+        sh.write_text(f"set +e\nbash tools/cc.sh {rel(src)} {rel(obj)} {' '.join(flag_list)} > {rel(log)} 2>&1\n",
+                      newline="\n")
+        env = dict(os.environ)
+        gitbin = r"C:\Program Files\Git\bin"
+        if os.path.isdir(gitbin):
+            env["PATH"] = gitbin + os.pathsep + env.get("PATH", "")
+        env.setdefault("EE296_WSL_DISTRO", "Ubuntu-22.04")
+        bash = shutil.which("bash", path=env.get("PATH"))
+        if bash is None:
+            return {"matched": False, "diff_output": "bash not found on PATH"}
+        subprocess.run([bash, rel(sh)], cwd=self.repo_root, env=env, capture_output=True)
+        if not obj.exists():
+            tail = log.read_text(errors="ignore")[-400:] if log.exists() else "(no log)"
+            return {"matched": False, "diff_output": "COMPILE failed: " + tail}
+        import elf_layout
+        with open(obj, "rb") as fh:
+            of = ELFFile(fh)
+            found = None
+            for fn in elf_layout.functions(of):
+                if fn.name == func_name:
+                    found = (fn.code, retail.reloc_masks(of, fn.section_index), fn.start)
+        if found is None:
+            return {"matched": False, "diff_output": f"{func_name} not defined in object"}
+        code, masks, start = found
+        with open(elf_path, "rb") as fh:
+            want = retail.read(retail.sections(ELFFile(fh)), addr, size)
+        if want is None:
+            return {"matched": False, "diff_output": f"place {addr:X} not in .text of {elf_path.name}"}
+        pad = len(want) - len(code)
+        if 0 < pad <= 12 and not any(want[len(code):]):
+            want = want[:len(code)]
+        if len(code) != len(want):
+            return {"matched": False, "diff_output": f"SIZE ours {len(code)} / retail {len(want)}"}
+        ours, theirs = retail.fields(code, masks, start), retail.fields(want, masks, start)
+        diff = sum(((a >> s) & 0xFF) != ((b >> s) & 0xFF)
+                   for a, b in zip(ours, theirs) for s in (0, 8, 16, 24))
+        if diff == 0:
+            return {"matched": True, "diff_output": "EXACT"}
+        import rabbitizer
+        import struct as _st
+        dis = lambda w: rabbitizer.Instruction(w, 0, category=rabbitizer.InstrCategory.R5900).disassemble()
+        out = []
+        for i in range(len(ours)):
+            if ours[i] == theirs[i]:
+                continue
+            a = dis(_st.unpack_from("<I", code, i * 4)[0])
+            b = dis(_st.unpack_from("<I", want, i * 4)[0])
+            out.append(f"    0x{i * 4:04X}  {a:40} | {b}")
+            if len(out) >= 40:
+                out.append("    ...")
+                break
+        return {"matched": False, "diff_output": f"BYTES {diff}/{len(want)}\n" + "\n".join(out)}
 
     # ---- Live struct-offset / header inspector (include/**/*.h) ----
 
