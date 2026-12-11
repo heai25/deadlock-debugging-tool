@@ -228,3 +228,204 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 Settings persist in `%APPDATA%\rac4-workbench\settings.json`; run logs go to
 `%LOCALAPPDATA%\rac4-workbench\runs\runs-<unix>.log` when "save every run" is on.
+
+## 9. OpenRAC native port — `rac4-pal` module (in progress, updated 2026-12-10)
+
+Separate track from the GUI above: building **Ratchet: Deadlocked PAL (SCES_532.85)
+as a native PC port** with OpenRAC (`C:\Users\irish\Desktop\strata-ai\OpenRAC`),
+module at `OpenRAC\port\game\rac4-pal`. Not the decomp+PCSX2 route.
+
+**Done:**
+
+- Toolchain verified: Clang 22.1.8 (`C:\Program Files\LLVM\bin`), VS Build Tools,
+  CMake, Ninja. Decomp PAL build is green: **49/49 MATCH**
+  (`build_levels.py --version pal -P 8 --bin build/bin-win --rounds 5`).
+- Generator script `C:\Users\irish\Desktop\strata-ai\gen_rac4_pal.py` authors the
+  module from rac4-ntsc + the PAL analysis:
+  - `config/pal_port_functions.tsv` — 1,205 US→PAL function remaps converted from
+    `config/pal_map.tsv` (main-program places only; 960 rows are level/frontbin).
+  - `config/pal_port_data_symbols.txt` — 118 moved main data symbols (splat form),
+    from `config/pal/data_symbols.tsv`.
+  - `hostgen.json` — id rac4-pal, serial SCES_532.85, **gp 0x002259FF** (from
+    `baserom/pal/main.elf` `.reginfo`; NTSC is 0x0022597F), entry `func_001574E8`
+    (same address in PAL), frame_rate 50, sources `["src"]`, skip 9,425 US-only
+    files, keep 3,475.
+  - host/ (dma/entry/heap/movie/pad/sound/trig/wad `.c`), `libraries.tsv`,
+    `profile.cpp`, icons, README copied from rac4-ntsc.
+- Build mechanics learned (`port/cmake/Games.cmake`, `tools/hostgen/program.py`):
+  - Every hostgen.json table path (catalogues/symbols/sources/includes) resolves
+    **relative to the decompilation source** given by `--source` — that's why the
+    generated tables live in the decomp's `config/` (same convention as rac4-ntsc's
+    `config/functions.tsv`). `libraries` and the module's `tables/*` glob are the
+    exceptions (module dir).
+  - Addresses: explicit table entries win; otherwise hostgen derives from names
+    (`D_2F32B8`→0x2F32B8; `00497CB0.c`→func at 0x497CB0). Same-address functions
+    need no entry — which is why the entry point needs no catalogue row.
+  - `--disc` must be a plain 2048-byte ISO 9660 image (`tools/openrac_common/iso9660.py`);
+    **CHD is rejected** ("not a PS2 disc image"). Use
+    `C:\Users\irish\OneDrive\Desktop\file-transfers-lan\Ratchet - Gladiator (Europe Australia) (EnFrDeEsIt).bin`
+    (cue says MODE1/2048; PVD verified at sector 16). `_dump.bin` (2448-byte frames)
+    also won't work; the CHD works only for runtime disc loading, not hostgen.
+
+**Build status:** ~2,500/4,801 infrastructure targets compile clean; hostgen runs
+and reads the disc. Current blocker:
+
+```
+ValueError: assembly signature for func_0044A410: expected an assembly-only function
+```
+
+The inherited `asm.signatures` rows (func_0044A410 / func_0044A5C8 / func_0044A7D0)
+are US addresses; in PAL those functions have C or moved. **Next step:** drop those
+signature rows (or repoint at PAL addresses), then re-check `host_functions` and
+`returns_64` lists the same way, and rebuild.
+
+**Known coverage gaps (expected; upstream rac4-ntsc is menu-stage only):**
+
+- PAL main-program catalogue = 3,538 functions (`config/pal/functions.tsv`; 12,964
+  total including levels).
+- ~95 root/boundary functions have no C and no PAL mapping (func_00157C58,
+  func_00437EB0, func_0046xxxx/func_0050xxxx series) — retail-translated from the
+  disc; retail names them by PAL address, so C code referencing US names may need
+  alias/remap handling when the build gets that far.
+- 9,388 src files skipped as US-only (in neither the converted catalogue nor the
+  PAL catalogue).
+
+**Build command** (from the OpenRAC root):
+
+```powershell
+$env:OPENRAC_CLANG="C:\Program Files\LLVM\bin\clang.exe"
+python tools/build_port.py rac4-pal `
+  --source C:\Users\irish\OneDrive\Desktop\ratchet-deadlock-port `
+  --disc "C:\Users\irish\OneDrive\Desktop\file-transfers-lan\Ratchet - Gladiator (Europe Australia) (EnFrDeEsIt).bin"
+```
+
+Logs: `C:\Users\irish\Desktop\strata-ai\rac4pal-build.log`, `...build2.log`,
+`...build3.log` (one per attempt: catalogue-path fix, CHD→bin fix).
+
+**Reminder:** `config/pal_port_functions.tsv` and `config/pal_port_data_symbols.txt`
+are untracked generated build inputs in this repo's working tree — never commit them
+(game data / build-output rule).
+
+### 10. BUILD SUCCEEDED (2026-12-10)
+
+`openrac-rac4-pal.exe` (31.9 MB, SDL3 static) built clean — 3,611/3,611 targets, exit 0,
+warnings only. Log: `rac4pal-build6.log`. Three fixes got it there, after the catalogue
+and CHD fixes of attempts 1–3:
+
+1. **Dropped NTSC `asm.signatures`** from the generated `hostgen.json` (generator edit).
+   The three glyph-builder signatures (`func_0044A410/0044A5C8/0044A7D0`) are US-disc
+   translation hints; in PAL those names have no placement (absent from `pal_map.tsv` and
+   the PAL catalogue), and `asmc.py` hard-errors when a signature symbol resolves to a
+   host function or is missing. `asm.signatures` removed wholesale; `asm.gp`/`asm.retail`
+   kept.
+2. **Removed `"."` from `includes`** (now `["include", "src"]`). The hostgen input digest
+   walks every include root; `"."` made it walk the decomp's `build/` tree, racing clang
+   temp files (`FileNotFoundError` on `build\tmp\cc*.i`). No root-level headers exist, so
+   `"."` was redundant.
+3. **Expanded the elided typedef declarations in `include/ui_object.h`** to full
+   prototypes (14 lines: 7 `UiObjectFlagCallback`, 7 `UiObjectIntegerCallback`).
+   `UiObjectFlagCallback func_00508C90;` is valid C (elided declarator), but clang reports
+   the *written* type — the bare typedef name — so hostgen's `lower.py:744` parsed it as
+   `Base(name='UiObjectFlagCallback')` and hard-stopped. Full prototypes are
+   semantics-identical (all 14 `.c` definitions verified to match `s32(void*,u32,u32)` /
+   `s32(void*,s32,s32)`), so decomp codegen is unaffected. The typedefs themselves stay.
+   `net_session.h` / `deferred_callback_queue.h` use *pointer* typedefs — no issue there.
+
+**Runtime setup (in progress):** the port wants `--data <project-root>` (it appends
+`iso_data/rac4` itself) containing `SCES_532.85` **and `sectors.tsv`**. The disc's ISO
+fileset is only 38 files (~15 MB); the ~4.3 GB of game data lives in raw sector space, so
+the full setup is `python tools/extractor.py <image>.iso --game rac4 --extract --proj-path
+<root>` (the C++ `openrac-extractor.exe` writes a different, insufficient layout). The
+extractor requires a `.iso` suffix — `SCES_532.85.iso` is a hard link to the Gladiator
+`.bin`. The disc validates against `games/rac4/game.json` (boot SHA-1
+`2ca8d367…`, contents `998d38c1…`): it is the exact recorded SCES_532.85 build.
+
+Next: run `openrac-rac4-pal.exe --data <rac4pal-data> --skip-movies --stop-on-missing`
+once `sectors.tsv` + lumps are written; expect the menu stage (upstream NTSC never reaches
+gameplay).
+
+### 11. Runtime functions progress (2026-12-11)
+
+**Boot state:** the port boots headless into the menu/data stage. Run logs:
+`C:\Users\irish\Desktop\strata-ai\rac4pal-data\verify2_err.txt` (09:22), `verify3_err.txt`
+(post address-fix), and `verify6_err.txt` (75-second run after the 0x163xxx series fix;
+CPU-active ~74 s, 148 MB, no stall). The WAD pipeline is verified working:
+`[debug] Deadlocked WAD at 01e1d800: 509392 -> 960272 bytes`.
+
+**Functions fixed:**
+
+- `func_004E8378` — VIF0 DMA hang (early boot stall). Fixed earlier.
+- `func_0046A500` — WAD decompressor hang. Host-routed fix:
+  `port/game/rac4-pal/host/wad.c` (`func_0046A500` → `openrac_wad_routine(..., "Deadlocked")`)
+  plus a `libraries.tsv` row (`rac4WadDecompress2`, host, `int (int, int)`). Verified by the
+  09:22 run above. Debug knobs: `OPENRAC_TRACE_WAD=1`, `OPENRAC_STUCK=<seconds>[:<frames>]`.
+- `func_00460138` / `func_00460158` — US/PAL address mismatch: bound at name-derived US
+  addresses while the PAL game calls `0x00460978`/`0x00460998`. Root cause: hostgen's
+  `code_places()` (`port/tools/hostgen/program.py`) prefers the address in the function name;
+  catalogue rows (`config/pal_port_functions.tsv:413-414`) land in `program.symbols` and are
+  ignored whenever the name states an address — hostgen's "Places with no function" report
+  cannot see this (it checks `places` only). Fixed with two rows appended to
+  `config/pal_port_executable_functions.tsv`, the designated mechanism whose header states
+  exactly this ("The catalogue alone cannot do this… this table's `executable_entry_at` wins");
+  its other 97 rows already worked (`func_00460020`→`0x00460860` etc.). Verified: the rebuild
+  binds both at the PAL addresses (`functions.c:2685-2686`) and the 75-second run
+  (`verify3_err.txt`) logs zero hits for either address.
+- `func_00163980` — the `0x00163a28` coverage gap (open issue 1 below). `src/core/00163980.c`
+  un-skipped in `port/game/rac4-pal/hostgen.json` and bound at its PAL place with an
+  `executable_functions` row `func_00163980  0x00163A28`. Verified: `functions.c` binds it at
+  `0x00163A28` with a thunk, and the 75-second run logs zero hits for `0x00163a28`.
+- **0x163xxx boot series rebind (2026-12-11).** The same name-stated-US-address trap that hit
+  `func_00460138/158` also affects the whole `0x1630A0…0x163AD8` boot family: every included
+  member was bound at its US name address while the PAL game calls the PAL place. After fixing
+  `func_00163980` the run advanced and fired the next member (`0x00163a98` = `func_001639F0`),
+  so the whole included series was rebound in one pass via `config/pal_port_executable_functions.tsv`
+  rows (PAL places from `config/pal/map.tsv`, all 100.00): `func_001630A0→0x001630A8`,
+  `func_00163218→0x00163220`, `func_001634A8→0x00163550`, `func_00163808→0x001638B0`,
+  `func_00163958→0x00163A00`, `func_00163960→0x00163A08`, `func_001639F0→0x00163A98`,
+  `func_00163AD8→0x00163B80`. Verified: all bound at PAL addresses; zero series errors.
+- **Three more series un-skips (2026-12-11).** The now-advancing code called two more skipped
+  series members (`func_00163928`, `func_00163840` warned "no C … does nothing"); `func_00163840`
+  also calls `func_001634F0`. All three are 100.00-matched with clean dependencies (data
+  `D_21D940`/`D_0021DF40/48/50/58` are name-derived and not on the moved list; callees
+  `func_00126E20`/`func_00157F98` already included), so they were un-skipped and bound at their
+  PAL places: `func_001634F0→0x00163598`, `func_00163840→0x001638E8`, `func_00163928→0x001639D0`.
+  Verified: all three bound at PAL addresses; their warnings gone.
+
+**Open function issues, in order:**
+
+1. ~~`0x00163a28` — coverage gap.~~ **RESOLVED 2026-12-11** — `func_00163980` un-skipped and
+   bound at `0x00163A28`; the whole 0x163xxx series rebound (see "Functions fixed" above).
+   `verify6_err.txt` logs zero series errors.
+
+2. **`0x00460560` — unmapped (still open).** In no catalogue, not in `pal/map.tsv`, not in
+   `nonmatching/`. Classification so far: it lies *inside* an unmatched 1224-byte function placed
+   at PAL `0x00460230` (`config/pal/inventory.tsv` ~line 2720, main program) — no function
+   *starts* at `0x460560`. So this is not a binding gap; the containing function needs decomp
+   matching (and possibly a split) before `0x00460560` can resolve. Fired once per run
+   (`verify6_err.txt`). **This is matching work** — needs a `tools/claims.py` reservation +
+   GitHub issue #112 coordination per AGENTS.md, and edits under the decomp `src/` (outside this
+   session's no-src-edit constraint).
+
+3. **No-C functions reached at boot (still open)** — each warns "has no C in the port yet; it
+   does nothing": `func_00454140` (known, `config/pal/functions.tsv:2396`, 14 level placements),
+   `func_0048F960`, `func_004E0638`. These have no matched C anywhere (unlike the 0x163xxx series,
+   which was matched-but-skipped), so covering them is new matching work — same claims/coordination
+   requirement as item 2.
+
+4. **`func_00000000` NULL-call warning (new artifact, 2026-12-11).** After enabling the real
+   `func_001634F0` state machine, one run logs `func_00000000 has no C … does nothing`: the
+   state machine calls a handler through `D_0021DF40/48/50/58` (or the `D_21D940[3]` callback)
+   that is NULL at that point. The runtime catches it (no crash; boot unaffected). Likely a data
+   -initialisation difference (the handler tables are not populated before this runs in the port),
+   not a matching error. Watch for state-machine desync in gameplay; if seen, the fix is data init,
+   not these functions. Reverting the `func_001634F0` un-skip would silence it but leave the state
+   machine a no-op.
+
+Cross-release references checked: all 14 OpenRAC ports are already local under `port/game/`
+(rac1…rac4, ntsc/pal variants); nothing to download — other games do not share these addresses,
+and this game's remap data is already in the decomp catalogues.
+
+**Next:** item 1 (0x163xxx series) is done and verified. Items 2–3 (`0x00460560` containment +
+the three no-C boot functions) are decomp matching work requiring `tools/claims.py` reservations
+and issue #112 coordination, plus edits under the decomp `src/` — flag to the user before starting.
+Also keep an eye on the `func_00000000` NULL-call artifact (item 4).

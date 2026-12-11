@@ -1,0 +1,5 @@
+# name	address	size	segment
+# PAL main places for functions the decomp has no C for (no config/pal/map.tsv row),
+# discovered by decoding the jal/j targets of their retail callers. hostgen reads
+# these so retail.py translates them from the disc instead of stubbing them no-op.
+func_004F6D08	0x004f7d88	0x1f0	_text

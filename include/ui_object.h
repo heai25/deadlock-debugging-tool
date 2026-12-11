@@ -33,20 +33,22 @@ extern UiCallbackTable D_00336548;
 UiStoredCallback func_00507CD0(void *table, u32 key);
 s32 func_00508D00(UiCallbackTable *table, u32 key, UiStoredCallback callback);
 
-UiObjectFlagCallback func_00508C90;
-UiObjectFlagCallback func_005097C0;
-UiObjectFlagCallback func_0050A180;
-UiObjectFlagCallback func_0050A870;
-UiObjectFlagCallback func_0050AEF0;
-UiObjectFlagCallback func_0050B4A0;
-UiObjectFlagCallback func_0050BB10;
+/* Full prototypes, not elided typedef declarations: hostgen reads each declaration's
+   written type, and a bare 'UiObjectFlagCallback' would parse as an unknown base type. */
+s32 func_00508C90(void *object, u32 mask, u32 value);
+s32 func_005097C0(void *object, u32 mask, u32 value);
+s32 func_0050A180(void *object, u32 mask, u32 value);
+s32 func_0050A870(void *object, u32 mask, u32 value);
+s32 func_0050AEF0(void *object, u32 mask, u32 value);
+s32 func_0050B4A0(void *object, u32 mask, u32 value);
+s32 func_0050BB10(void *object, u32 mask, u32 value);
 
-UiObjectIntegerCallback func_00508EE8;
-UiObjectIntegerCallback func_00509898;
-UiObjectIntegerCallback func_0050A258;
-UiObjectIntegerCallback func_0050A948;
-UiObjectIntegerCallback func_0050AFC8;
-UiObjectIntegerCallback func_0050B578;
-UiObjectIntegerCallback func_0050BBE8;
+s32 func_00508EE8(void *object, s32 a, s32 b);
+s32 func_00509898(void *object, s32 a, s32 b);
+s32 func_0050A258(void *object, s32 a, s32 b);
+s32 func_0050A948(void *object, s32 a, s32 b);
+s32 func_0050AFC8(void *object, s32 a, s32 b);
+s32 func_0050B578(void *object, s32 a, s32 b);
+s32 func_0050BBE8(void *object, s32 a, s32 b);
 
 #endif
