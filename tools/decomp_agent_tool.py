@@ -1044,7 +1044,7 @@ def query_strata_qwen(endpoint: str, model: str, messages: list) -> str:
     headers = {"Content-Type": "application/json",
                "Authorization": f"Bearer {os.environ.get('STRATA_API_KEY', 'local-strata')}"}
     req = urllib.request.Request(endpoint, data=payload, headers=headers)
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=int(os.environ.get("STRATA_TIMEOUT", "180"))) as resp:
         return json.loads(resp.read().decode("utf-8"))["choices"][0]["message"]["content"]
 
 
