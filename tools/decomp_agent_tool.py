@@ -246,28 +246,50 @@ class Rac4DecompTool:
         return original + "\n\n" + new_func_code.strip() + "\n"
 
     def verify_c_candidate(self, func_name: str, c_path: Path, candidate_code: str) -> dict:
-        """Byte-for-byte check: PAL place via map.tsv when the function has one
-        (the US catalogue's address is wrong for PAL retail), else the repo's
-        try_func pipeline; diff.py as fallback."""
-        if self.pal_place(func_name) is not None:
-            return self.verify_pal(func_name, candidate_code)
-        backup = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
-        c_path.parent.mkdir(parents=True, exist_ok=True)
-        c_path.write_text(self.apply_c_replacement(c_path, func_name, candidate_code), encoding="utf-8")
+        """Byte-for-byte check against the PAL disc. PAL functions go through
+        check_func.py --version pal, which resolves the place from
+        config/pal/map.tsv or the inventory catalogue, so main-executable and
+        not-yet-matched functions resolve too (the old pal_place lookup only
+        matched level_NN:.text rows in map.tsv and fell through to the US
+        catalogue, scoring every main function a false (0, -N)). Names that are
+        not PAL catalogue entries fall back to the US try_func pipeline. The
+        ee-gcc profiles build inside WSL, so EE296_WSL_DISTRO must name an
+        installed distro (Ubuntu-22.04; the toolchain default docker-desktop is
+        not installed here)."""
         work = self.repo_root / "build" / "try" / func_name
         work.mkdir(parents=True, exist_ok=True)
         cand = work / "agent_candidate.c"
         cand.write_text(candidate_code, encoding="utf-8")
         env = dict(os.environ)
+        gitbin = r"C:\Program Files\Git\bin"
+        if os.path.isdir(gitbin):
+            env["PATH"] = gitbin + os.pathsep + env.get("PATH", "")
+        env.setdefault("EE296_WSL_DISTRO", "Ubuntu-22.04")
+        env.setdefault("EE29_01_WSL_DISTRO", "Ubuntu-22.04")
         ovl = self.repo_root / "build" / "ovl"
         if ovl.is_dir():
             env.setdefault("OVERLAYS", str(ovl))
-        proc = subprocess.run([sys.executable, str(self.repo_root / "tools" / "try_func.py"),
-                               func_name, str(cand)], cwd=self.repo_root, capture_output=True, text=True, env=env)
+        proc = subprocess.run([sys.executable, str(self.repo_root / "tools" / "check_func.py"),
+                               "--version", "pal", func_name, str(cand), "--diff"],
+                              cwd=self.repo_root, capture_output=True, text=True, env=env)
         output = (proc.stdout + "\n" + proc.stderr).strip()
+        if "catalogue name" in output:
+            # Not a PAL function: check the US pipeline instead.
+            backup = c_path.read_text(encoding="utf-8", errors="ignore") if c_path.exists() else ""
+            c_path.parent.mkdir(parents=True, exist_ok=True)
+            c_path.write_text(self.apply_c_replacement(c_path, func_name, candidate_code), encoding="utf-8")
+            proc = subprocess.run([sys.executable, str(self.repo_root / "tools" / "try_func.py"),
+                                   func_name, str(cand)], cwd=self.repo_root,
+                                  capture_output=True, text=True, env=env)
+            output = (proc.stdout + "\n" + proc.stderr).strip()
+            matched = "EXACT" in output and "SIZE" not in output and "COMPILE" not in output
+            if not matched:
+                c_path.write_text(backup, encoding="utf-8")
+            return {"matched": matched, "diff_output": output}
+        # check_func words its verdicts "MATCH" / "disc"; align them with the
+        # repo's "EXACT" / "retail" so match detection and score_diff_output work.
+        output = output.replace(": MATCH", ": EXACT").replace(" / disc ", " / retail ")
         matched = "EXACT" in output and "SIZE" not in output and "COMPILE" not in output
-        if not matched:
-            c_path.write_text(backup, encoding="utf-8")
         return {"matched": matched, "diff_output": output}
 
     def promote_function(self, func_name: str, s_file_rel: str) -> str:
