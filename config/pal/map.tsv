@@ -13889,3 +13889,7 @@ func_L00_005E15D0	src/pal/overlays/l00_multiplayer_menu/L00_005E15D0.c	match	fun
 func_L00_0060B668	src/pal/overlays/l00_multiplayer_menu/L00_0060B668.c	match	func_L00_0060B668	level_00:.text:0060B668:1720	100.00
 func_L00_00670CF0	src/pal/overlays/l00_multiplayer_menu/L00_00670CF0.c	match	func_L00_00670CF0	level_00:.text:00670CF0:108	100.00
 func_L01_00537B20	src/pal/overlays/l01_dreadzone_station/L01_00537B20.c	match	func_L01_00537B20	level_01:.text:00537B20:136	100.00
+func_L00_00597408	src/pal/overlays/l00_multiplayer_menu/L00_00597408.c	match	func_L00_00597408	level_00:.text:00597408:48	100.00
+func_L00_005F4030	src/pal/overlays/l00_multiplayer_menu/L00_005F4030.c	match	func_L00_005F4030	level_00:.text:005F4030:120	100.00
+func_L01_00596438	src/pal/overlays/l01_dreadzone_station/L01_00596438.c	match	func_L01_00596438	level_01:.text:00596438:268	100.00
+func_L01_00654BF8	src/pal/overlays/l01_dreadzone_station/L01_00654BF8.c	match	func_L01_00654BF8	level_01:.text:00654BF8:40	100.00
