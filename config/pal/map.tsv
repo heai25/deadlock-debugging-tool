@@ -13276,6 +13276,7 @@ func_00163290	nonmatching/core/func_00163290.c	near	func_00163298	main:core.text
 func_001633D0	nonmatching/core/func_001633D0.c	near	func_001633D8	main:core.text:001633D8:56	44.64
 func_00163A28	nonmatching/core/func_00163A28.c	near	func_00163AD0	main:core.text:00163AD0:152	99.34
 func_00406D60	nonmatching/game/func_00406D60.c	none	-	-	0.00
+func_00460230	nonmatching/core/func_00460230.c	none	-	-	0.00
 func_00461570	nonmatching/game/func_00461570.c	near	func_00461DB0	main:.text:00461DB0:284	100.00
 func_00461690	nonmatching/game/func_00461690.c	near	func_00461ED0	main:.text:00461ED0:176	100.00
 func_00461740	nonmatching/game/func_00461740.c	near	func_00461F80	main:.text:00461F80:588	100.00
