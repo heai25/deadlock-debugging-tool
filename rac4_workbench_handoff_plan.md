@@ -429,3 +429,15 @@ and this game's remap data is already in the decomp catalogues.
 the three no-C boot functions) are decomp matching work requiring `tools/claims.py` reservations
 and issue #112 coordination, plus edits under the decomp `src/` — flag to the user before starting.
 Also keep an eye on the `func_00000000` NULL-call artifact (item 4).
+
+## 12. Decomp matching / launch-pipeline track (2026-12-12)
+
+Separate from the GUI and the native-port tracks above: the **decomp itself** (this repo's
+`src/`) sits at **12,114 / 18,401 functions (65.8%), 32.67% of code** (PAL), and cross-port
+matching is **exhausted** — no further function is landable from the rac2/rac3 donors. Producing
+a *launchable rebuilt binary* from the decomp is its **open question #1** (full image → link at
+retail addresses → WAD pack + loader → disc); the state, the three honest paths and the
+proof-of-concept steps are recorded in **`rac4_launch_plan.md`** (repo root), paused for later.
+The verified DNAS cipher tools (`include/dnas.h`, `tools/dnas.py`) are committed there; the 6
+DNAS-protected level functions are **not** cross-port landable (their donor C is not byte-exact —
+see `build/crossport/stuck_functions.md`, local-only).
