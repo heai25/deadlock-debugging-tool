@@ -13868,3 +13868,9 @@ func_L05_004942F0	src/pal/overlays/l05_dark_cathedral/L05_004942F0.c	match	func_
 func_L06_004C6DA0	src/pal/overlays/l06_temple_of_shaar/L06_004C6DA0.c	match	func_L06_004C6DA0	level_06:.text:004C6DA0:32	100.00
 func_004F17E0	src/pal/core/004F17E0.c	match	func_004F17E0	main:.text:004F17E0:208	100.00
 func_L01_005A5698	src/pal/overlays/l01_dreadzone_station/L01_005A5698.c	match	func_L01_005A5698	level_01:.text:005A5698:76	100.00
+func_0053E008	src/pal/core/0053E008.c	match	func_0053E008	main:.text:0053E008:44	100.00
+func_L00_005B0528	src/pal/overlays/l00_multiplayer_menu/L00_005B0528.c	match	func_L00_005B0528	level_00:.text:005B0528:40	100.00
+func_L00_005B0550	src/pal/overlays/l00_multiplayer_menu/L00_005B0550.c	match	func_L00_005B0550	level_00:.text:005B0550:36	100.00
+func_L00_005B06F8	src/pal/overlays/l00_multiplayer_menu/L00_005B06F8.c	match	func_L00_005B06F8	level_00:.text:005B06F8:64	100.00
+func_L00_005E1728	src/pal/overlays/l00_multiplayer_menu/L00_005E1728.c	match	func_L00_005E1728	level_00:.text:005E1728:32	100.00
+func_L00_0066A110	src/pal/overlays/l00_multiplayer_menu/L00_0066A110.c	match	func_L00_0066A110	level_00:.text:0066A110:264	100.00
