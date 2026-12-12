@@ -13702,3 +13702,17 @@ func_L00_00776A30	src/pal/overlays/l00_multiplayer_menu/L00_00776A30.c	match	fun
 func_L00_0077A260	src/pal/overlays/l00_multiplayer_menu/L00_0077A260.c	match	func_L00_0077A260	level_00:.text:0077A260:40	100.00
 func_L41_003D55D0	src/pal/overlays/l41_battledome_tower/L41_003D55D0.c	match	func_L41_003D55D0	level_41:.text:003D55D0:36	100.00
 func_L41_0044A1F8	src/pal/overlays/l41_battledome_tower/L41_0044A1F8.c	match	func_L41_0044A1F8	level_41:.text:0044A1F8:36	100.00
+func_00436E58	src/pal/core/00436E58.c	match	func_00436E58	main:.text:00436E58:64	100.00
+func_00436E98	src/pal/core/00436E98.c	match	func_00436E98	main:.text:00436E98:64	100.00
+func_00436ED8	src/pal/core/00436ED8.c	match	func_00436ED8	main:.text:00436ED8:68	100.00
+func_0043AB10	src/pal/core/0043AB10.c	match	func_0043AB10	main:.text:0043AB10:64	100.00
+func_004547C0	src/pal/core/004547C0.c	match	func_004547C0	main:.text:004547C0:180	100.00
+func_004BAA10	src/pal/core/004BAA10.c	match	func_004BAA10	main:.text:004BAA10:40	100.00
+func_L00_00507D18	src/pal/overlays/l00_multiplayer_menu/L00_00507D18.c	match	func_L00_00507D18	level_00:.text:00507D18:144	100.00
+func_L00_00526F08	src/pal/overlays/l00_multiplayer_menu/L00_00526F08.c	match	func_L00_00526F08	level_00:.text:00526F08:188	100.00
+func_L00_00528DD8	src/pal/overlays/l00_multiplayer_menu/L00_00528DD8.c	match	func_L00_00528DD8	level_00:.text:00528DD8:112	100.00
+func_L00_00528E48	src/pal/overlays/l00_multiplayer_menu/L00_00528E48.c	match	func_L00_00528E48	level_00:.text:00528E48:276	100.00
+func_L00_0052A678	src/pal/overlays/l00_multiplayer_menu/L00_0052A678.c	match	func_L00_0052A678	level_00:.text:0052A678:756	100.00
+func_L00_0052B650	src/pal/overlays/l00_multiplayer_menu/L00_0052B650.c	match	func_L00_0052B650	level_00:.text:0052B650:248	100.00
+func_L00_0052C2E8	src/pal/overlays/l00_multiplayer_menu/L00_0052C2E8.c	match	func_L00_0052C2E8	level_00:.text:0052C2E8:252	100.00
+func_L00_00540AF8	src/pal/overlays/l00_multiplayer_menu/L00_00540AF8.c	match	func_L00_00540AF8	level_00:.text:00540AF8:392	100.00
