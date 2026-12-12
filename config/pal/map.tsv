@@ -13879,3 +13879,5 @@ func_0046DEA0	src/pal/core/0046DEA0.c	match	func_0046DEA0	main:.text:0046DEA0:64
 func_00476C00	src/pal/core/00476C00.c	match	func_00476C00	main:.text:00476C00:304	100.00
 func_004783C0	src/pal/core/004783C0.c	match	func_004783C0	main:.text:004783C0:120	100.00
 func_L00_006ACEB0	src/pal/overlays/l00_multiplayer_menu/L00_006ACEB0.c	match	func_L00_006ACEB0	level_00:.text:006ACEB0:48	100.00
+func_0046DC20	src/pal/core/0046DC20.c	match	func_0046DC20	main:.text:0046DC20:96	100.00
+func_L00_0061E918	src/pal/overlays/l00_multiplayer_menu/L00_0061E918.c	match	func_L00_0061E918	level_00:.text:0061E918:156	100.00
