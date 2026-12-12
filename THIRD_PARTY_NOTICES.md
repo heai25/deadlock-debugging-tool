@@ -493,6 +493,16 @@ These PAL reconstructions also use the public RAC3 sources pinned below; each ta
 | `src/pal/overlays/shared/L00_006F2370.c` | `src/levels/shared/L39_00662678.c` | `func_L39_00665CC0` | `cd0e7c20fd8a93116566ba2e024fa2f3536bd30c` |
 | `src/pal/overlays/l41_battledome_tower/L41_00411F80.c` | `src/levels/shared/L40_00420998.c` | `func_L40_004224F8` | `cd0e7c20fd8a93116566ba2e024fa2f3536bd30c` |
 | `src/pal/overlays/l41_battledome_tower/L41_00621CE8.c` | `src/levels/shared/L40_005416F0.c` | `func_L40_005416F0` | `cd0e7c20fd8a93116566ba2e024fa2f3536bd30c` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_00516FB0.c` | `src/levels/39_multiplayer_menu/L39_004DA968.c` | `func_L39_004DACB0` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_00519020.c` | `src/levels/39_multiplayer_menu/L39_004DB660.c` | `func_L39_004DCD20` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_00519F00.c` | `src/levels/39_multiplayer_menu/L39_004DD858.c` | `func_L39_004DDC00` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0051B248.c` | `src/levels/39_multiplayer_menu/L39_004DEB90.c` | `func_L39_004DEF48` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0051C050.c` | `src/levels/39_multiplayer_menu/L39_004DF158.c` | `func_L39_004DFD50` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_00536FC0.c` | `src/levels/39_multiplayer_menu/L39_004FACB0.c` | `func_L39_004FACB0` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0053DE18.c` | `src/levels/39_multiplayer_menu/L39_005013E0.c` | `func_L39_00501B08` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0053E928.c` | `src/levels/39_multiplayer_menu/L39_005013E0.c` | `func_L39_00502618` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0053F308.c` | `src/levels/39_multiplayer_menu/L39_005013E0.c` | `func_L39_00502FF8` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
+| `src/pal/overlays/l00_multiplayer_menu/L00_0053F4B8.c` | `src/levels/39_multiplayer_menu/L39_005013E0.c` | `func_L39_005031A8` | `20d74f5151917d8d3dcc97b2f0e6a0670215f257` |
 
 ## Further PAL engine-family references
 
