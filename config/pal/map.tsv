@@ -1145,6 +1145,7 @@ func_00163980	src/core/00163980.c	match	func_00163A28	main:core.text:00163A28:10
 func_001639F0	src/core/001639F0.c	match	func_00163A98	main:core.text:00163A98:8	100.00
 func_001639F8	src/core/001639F8.c	match	func_00163AA0	main:core.text:00163AA0:28	100.00
 func_00163AC0	src/core/00163AC0.c	match	func_00163B68	main:core.text:00163B68:20	100.00
+func_00163AC8	src/core/00163AC8.c	differs	-	-	0.00
 func_00163AD0	src/pal/core/00163AD0.c	match	func_00163AD0	main:core.text:00163AD0:152	100.00
 func_00163AD8	src/core/00163AD8.c	match	func_00163B80	main:core.text:00163B80:8	100.00
 func_00163AE0	src/core/00163AE0.c	match	func_00163B88	main:core.text:00163B88:48	100.00
