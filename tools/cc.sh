@@ -11,6 +11,12 @@ src=$1
 out=$2
 shift 2
 CC=toolchain/sn-prodg-3.01/usr/local/sce/ee/gcc/bin/ee-gcc2953.exe
+# The Windows drivers cannot derive their exec prefix (and so cannot find
+# cpp/cc1/as) from a relative or MSYS-style argv[0]; hand them a Windows
+# absolute path when running under Git Bash.
+if [ -f "$CC" ] && command -v cygpath >/dev/null 2>&1; then
+    CC="$(cygpath -w "$(cd "$(dirname "$CC")" && pwd)/$(basename "$CC")")"
+fi
 export WINEDEBUG=-all
 # Git Bash runs the 32-bit EXEs natively; other hosts use Wine when available,
 # else wibo. $WINE names another runner (set but empty: run natively).
