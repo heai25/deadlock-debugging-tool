@@ -1,0 +1,27 @@
+# The game built from each disc the agent has, byte for byte, and the reports made again from it
+# equal the committed ones. .crow/scripts/ci.sh build.
+# Any Linux agent takes it; one without discs builds nothing (.crow/README.md, Discs).
+labels:
+  platform: linux/amd64
+
+when:
+  # Not on pull requests: the merge queue runs it once per batch.
+  # The merge queue tests its batches there (git.openrac.dev/OpenRAC/merge-queue).
+  - event: push
+    branch: queue/main
+  - event: manual
+
+clone:
+  - name: clone
+    image: codefloe.com/crow-plugins/clone:1.2.3
+    settings:
+      recursive: false
+      lfs: false
+
+steps:
+  - name: build
+    # 32-bit Debian: the build's tools are 32-bit. ci.sh adds its packages from
+    # snapshot.debian.org (lib.sh, setup_debian).
+    image: docker.io/i386/debian:bookworm@sha256:d7b4cda12aec9a2cca14c6720f4825664673e75caf70d6637d8553d166854703
+    commands:
+      - bash .crow/scripts/ci.sh build
