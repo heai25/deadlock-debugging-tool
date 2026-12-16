@@ -341,9 +341,13 @@ def main():
     regen = subprocess.run([str(VENV_PY), "tools/match_map.py", "--version", "us", "--write"],
                            cwd=str(ROOT), capture_output=True, text=True)
     if regen.returncode == 0:
+        # full regen drops the restored #112-batch matches; re-add them before
+        # the report so the found-function record stays on the bars
+        subprocess.run([str(VENV_PY), "build/restore_matches.py"],
+                       cwd=str(ROOT), capture_output=True, text=True)
         subprocess.run([str(VENV_PY), "tools/progress.py", "--write"],
                        cwd=str(ROOT), capture_output=True, text=True)
-        print("progress regenerated (match_map regen + report)")
+        print("progress regenerated (match_map regen + restore + report)")
     else:
         tail = (regen.stderr or regen.stdout).strip().splitlines()[-1:] or [""]
         print("match_map regen refused, progress report untouched: " + tail[0])
