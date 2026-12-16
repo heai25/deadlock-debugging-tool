@@ -1391,7 +1391,7 @@ func_00407478	src/game/00407478.c	nomatch	-	-	0.00
 func_004074A8	src/game/004074A8.c	nomatch	-	-	0.00
 func_004074E8	src/game/004074E8.c	match	func_004074E8	main:.text:004074E8:12,frontbin:.text:00407268:12	100.00
 func_004075B8	src/pal/game/004075B8.c	other	-	-	0.00
-func_004076C8	src/pal/game/004076C8.c	other	-	-	0.00
+func_004076C8	src/game/004076C8.c	match	func_004076C8	main:.text:004076C8:20,frontbin:.text:00407448:20	100.00
 func_004076E0	src/pal/game/004076E0.c	other	-	-	0.00
 func_004077A0	src/pal/game/004077A0.c	other	-	-	0.00
 func_00407860	src/pal/game/00407860.c	other	-	-	0.00
