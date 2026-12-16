@@ -1,7 +1,7 @@
 #include "common.h"
 
 /* Returns the length of the leading part of s that holds no character of reject. */
-s32 func_00122020__pal(s8 *s, s8 *reject)
+s32 func_00122020(s8 *s, s8 *reject)
 {
     s8 *start = s;
     s8 *r;

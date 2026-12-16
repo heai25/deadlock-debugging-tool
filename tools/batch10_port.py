@@ -308,6 +308,41 @@ def main():
         summary.append("| %s | " % half + " | ".join(str(c[k]) for k in keys) + " |")
     (ROOT / "BATCH10_PROGRESS.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
 
+    # Keep the repo's progress report in step with this run: build objects for
+    # anything just landed, then a full map regen and the report the workbench
+    # bars read. A refused regen leaves the report untouched and says so.
+    for rel in landed:
+        area = Path(rel).parent.name
+        addr = Path(rel).stem.upper()
+        if area not in ("core", "net", "game"):
+            continue
+        src = ROOT / rel
+        obj = ROOT / "build" / "obj" / ("%s_%s.o" % (area, addr))
+        if obj.exists():
+            continue
+        first = src.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        flags = []
+        if first and first[0].startswith("/* cflags:"):
+            flags = first[0][len("/* cflags:"):first[0].index("*/")].split()
+        for try_flags in (flags, []):
+            r = subprocess.run([GIT_BASH, "tools/cc.sh",
+                                rel.replace(os.sep, "/"),
+                                "build/obj/%s_%s.o" % (area, addr)] + try_flags,
+                               cwd=str(ROOT), capture_output=True, text=True)
+            if obj.exists():
+                break
+        if not obj.exists():
+            print("  obj build failed for %s" % rel)
+    regen = subprocess.run([str(VENV_PY), "tools/match_map.py", "--version", "us", "--write"],
+                           cwd=str(ROOT), capture_output=True, text=True)
+    if regen.returncode == 0:
+        subprocess.run([str(VENV_PY), "tools/progress.py", "--write"],
+                       cwd=str(ROOT), capture_output=True, text=True)
+        print("progress regenerated (match_map regen + report)")
+    else:
+        tail = (regen.stderr or regen.stdout).strip().splitlines()[-1:] or [""]
+        print("match_map regen refused, progress report untouched: " + tail[0])
+
     print("run %s: landed=%d verdicts=%d" % (args.half, len(landed), len(log_lines)))
     for name, kind, info in log_lines:
         print("  %s %s %s" % (name, kind, info))
