@@ -1,6 +1,6 @@
 #include "common.h"
 
-extern s32 D_0021DF50;
+extern s32 D_0021DF50_;
 extern s32 D_0021DF64;
 extern s32 D_0021DF68;
 extern s32 D_0021DF6C;
@@ -71,7 +71,7 @@ void func_004FADB8(void) {
     p = D_0020F480;
     n = 0;
     func_004FB8B8(&p, &n);
-    D_0021DF50 |= 1;
+    D_0021DF50_ |= 1;
     D_0021DFB0 = p - D_0020F480;
     D_00222080 = n;
 }

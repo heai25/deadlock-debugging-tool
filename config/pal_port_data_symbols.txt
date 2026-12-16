@@ -124,3 +124,8 @@ D_0021DF40 = 0x0021dfc8; // PAL
 D_0021DF48 = 0x0021dfd0; // PAL
 D_0021DF50 = 0x0021dfd8; // PAL
 D_0021DF58 = 0x0021dfe0; // PAL
+// R-region variants: the registrar/flag-writer functions in src/pal/ use the
+// trailing-underscore names below so the moved D_0021DF40/D_0021DF50 above
+// (the state machine's tables) are not overwritten by their dead stores.
+D_0021DF40_ = 0x0021df40; // PAL
+D_0021DF50_ = 0x0021df50; // PAL
