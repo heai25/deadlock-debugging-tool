@@ -27,6 +27,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The Sony EE profiles run headless inside WSL; this host's distro is
+# Ubuntu-22.04 (the scripts' docker-desktop default does not exist here).
+os.environ.setdefault("EE296_WSL_DISTRO", "Ubuntu-22.04")
+os.environ.setdefault("EE32_040921_WSL_DISTRO", "Ubuntu-22.04")
+
 ROOT = Path(__file__).resolve().parent.parent
 VENV_PY = ROOT / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
