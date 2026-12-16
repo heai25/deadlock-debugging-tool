@@ -1,0 +1,28 @@
+#!/bin/sh
+# Post-commit hook (enabled with: git config core.hooksPath tools)
+#
+# Keeps the Progress section in sync with every commit: regenerates both
+# progress reports (progress.py needs no toolchain, only the committed tables
+# and src/) and commits them when they changed. The heavy map regeneration
+# (tools/match_map.py --write, needs a current build) is NOT done here - run
+# tools/update_progress.ps1 for the full sequence before committing src/ work.
+#
+# Loop guard: this hook's own commits carry the marker below and are skipped.
+set -e
+last_msg=$(git log -1 --format=%s)
+case "$last_msg" in
+  *"refresh progress reports"*) exit 0 ;;
+esac
+
+repo=$(git rev-parse --show-toplevel)
+cd "$repo"
+py="$repo/venv/Scripts/python.exe"
+[ -f "$py" ] || py=python3
+
+"$py" tools/progress.py --write >/dev/null 2>&1 || exit 0
+"$py" tools/progress.py --version pal --write >/dev/null 2>&1 || exit 0
+
+if ! git diff --quiet -- progress/report.json progress/pal/report.json; then
+  git add progress/report.json progress/pal/report.json
+  git commit -q -m "chore: refresh progress reports (post-commit hook)"
+fi
