@@ -212,6 +212,8 @@ class Rac4DecompTool:
             "inferred_structs": self.infer_struct_candidates(disasm),
             "matched_exemplars": self.find_matched_exemplars(disasm),
             "inline_hints": self.detect_inline_patterns(disasm),
+            "pal_data_relocs": self.find_pal_data_relocs(disasm),
+            "enclosing_function": self.find_enclosing_function(func_name),
             "m2c_draft": m2c_draft,
         }
 
@@ -442,6 +444,159 @@ class Rac4DecompTool:
                             size = int(mm.group(3), 16)
                         return (int(mm.group(1)), int(mm.group(2), 16), size)
         return None
+
+    def find_enclosing_function(self, target):
+        """Resolve a func name or address to the map.tsv function that contains it.
+        Interior/split entries (0x00163AC8, 0x00460560) and NOCAT slots have no own
+        row; this returns the enclosing function + interior offset so the agent
+        decodes the whole body instead of a truncated slice."""
+        m = self.repo_root / "config" / "pal" / "map.tsv"
+        if not m.exists():
+            return None
+        name = target.strip() if isinstance(target, str) else None
+        addr = target if isinstance(target, int) else None
+        if isinstance(target, str):
+            mm = re.match(r"^(?:0x)?([0-9A-Fa-f]{6,8})$", target.strip())
+            if mm:
+                addr = int(mm.group(1), 16)
+        name_addr = None
+        if name:
+            fm = re.match(r"^func_([0-9A-Fa-f]{8})$", name)
+            if fm:
+                name_addr = int(fm.group(1), 16)
+        place_re = re.compile(r"(?:main:[\w.]+|level_\d\d:\.text):([0-9A-Fa-f]+):(\d+)")
+        best = None
+        for line in m.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if not cols or not cols[0]:
+                continue
+            if name and cols[0] == name:
+                return {"enclosing_function": cols[0], "is_interior": False,
+                        "src": cols[1] if len(cols) > 1 else "",
+                        "status": cols[2] if len(cols) > 2 else ""}
+            for field in cols[4:]:
+                for part in field.split(","):
+                    pm = place_re.search(part)
+                    if not pm:
+                        continue
+                    base = int(pm.group(1), 16)
+                    size = int(pm.group(2), 10)
+                    cand = addr if addr is not None else name_addr
+                    if cand is not None and base <= cand < base + size:
+                        if best is None or size < best["size"]:
+                            best = {"enclosing_function": cols[0],
+                                    "src": cols[1] if len(cols) > 1 else "",
+                                    "base_addr": f"0x{base:08X}", "size": size,
+                                    "interior_offset": f"+0x{cand - base:X}",
+                                    "is_interior": cand != base}
+        return best
+
+    def find_pal_data_relocs(self, disasm: str) -> list:
+        """Flag data symbols moved between the US and PAL images. config/pal_port_data_symbols.txt
+        maps 'US data name -> PAL address (moved symbols only)': D_00167EF8 = 0x00167f78 means the
+        symbol named from its US address 0x167EF8 lives at PAL 0x167f78 (+0x80). C carried over
+        from a US match must reference the PAL place, so surface any moved symbol whose PAL
+        address appears in this function's disassembly."""
+        src = self.repo_root / "config" / "pal_port_data_symbols.txt"
+        if not src.exists() or not disasm:
+            return []
+        by_pal = {}
+        pat = re.compile(r"^(D_[0-9A-Fa-f]{8})\s*=\s*0x([0-9A-Fa-f]+)\s*;")
+        for line in src.read_text(encoding="utf-8", errors="ignore").splitlines():
+            mm = pat.match(line.strip())
+            if mm:
+                us_addr = int(mm.group(1)[2:], 16)
+                pal_addr = int(mm.group(2), 16)
+                by_pal[pal_addr] = (mm.group(1), us_addr, pal_addr - us_addr)
+        if not by_pal:
+            return []
+        cands = set()
+        for h in re.findall(r"0[xX]([0-9A-Fa-f]{6,8})\b", disasm):
+            cands.add(int(h, 16))
+        for h in re.findall(r"(?<![0-9A-Fa-fxX])([0-9A-Fa-f]{6,8})(?![0-9A-Fa-f])", disasm):
+            cands.add(int(h, 16))
+        out = []
+        for a in sorted(cands):
+            if a in by_pal:
+                us_name, us_addr, delta = by_pal[a]
+                out.append({"us_symbol": us_name, "us_addr": f"0x{us_addr:08X}",
+                            "pal_addr": f"0x{a:08X}", "delta": f"{delta:+#x}",
+                            "note": "moved US->PAL; reference the PAL place in C"})
+        return out
+
+    # VU0-specific instruction markers: anything vector ('v...') plus the COP2
+    # quad transfers and the vector-pack / leading-zero helpers. Ordinary scalar
+    # mnemonics (sq, mtc1, lui, sub, ...) are not proof of VU0 on their own.
+    _VU0_DISTINCTIVE_EXTRA = {"lqc2", "sqc2", "qmtc2", "qmfc2", "mfc2", "mtc2",
+                              "prot3w", "pextuw", "pextlw", "pcpyld", "plzcw"}
+
+    def load_vu0_helpers(self) -> dict:
+        """Parse include/vu0.h into {helper: {sig, mnem}}. vu0.h is the vector
+        library: each helper stands for asm retail proves SN cc1 cannot emit from
+        C. The fact sheet uses this to point a VU0 function at the exact helper,
+        so the model writes matching vector code instead of scalar COP1 or raw
+        asm. mnem = the instruction bases the helper's own __asm__ emits
+        (directives/labels skipped). Cached; vu0.h is static per checkout."""
+        if getattr(self, "_vu0_helpers", None) is not None:
+            return self._vu0_helpers
+        helpers = {}
+        vu0 = self.repo_root / "include" / "vu0.h"
+        if vu0.exists():
+            text = vu0.read_text(encoding="utf-8", errors="ignore")
+            start_re = re.compile(
+                r"(#\s*define\s+(\w+)\s*\(|static\s+__inline__\s+[A-Za-z_][\w\s\*]*?\s+(\w+)\s*\()")
+            asm_re = re.compile(r"__asm__\s*\(\s*\"((?:[^\"\\]|\\.)*)\"")
+            marks = [(m.start(), m.group(2) or m.group(3), m.group(0))
+                     for m in start_re.finditer(text)]
+            for i, (pos, name, hdr) in enumerate(marks):
+                end = marks[i + 1][0] if i + 1 < len(marks) else len(text)
+                chunk = text[pos:end]
+                pm = re.search(r"\(([^)]*)\)", chunk)
+                params = " ".join(pm.group(1).split()) if pm else ""
+                if hdr.startswith("#"):
+                    sig = f"#define {name}({params})"
+                else:
+                    rm = re.match(r"static\s+__inline__\s+([A-Za-z_][\w\s\*]*?)\s+" + re.escape(name), chunk)
+                    sig = f"{rm.group(1).strip() if rm else ''} {name}({params})"
+                mnem = []
+                for am in asm_re.finditer(chunk):
+                    for instr in re.split(r"\\n\\t|\\n", am.group(1)):
+                        toks = instr.strip().split()
+                        if toks and not toks[0].startswith(".") and not toks[0].endswith(":"):
+                            if toks[0] not in mnem:
+                                mnem.append(toks[0])
+                helpers[name] = {"sig": sig, "mnem": mnem}
+        self._vu0_helpers = helpers
+        return helpers
+
+    def match_vu0_helpers(self, disasm: str) -> list:
+        """Which vu0.h vector helpers this function's disassembly calls for. A
+        helper is surfaced only when a VU0-specific instruction it emits (vsub.xyz,
+        vmul.xyzw, lqc2, qmtc2, prot3w, pextuw, vsqrt, ...) is present, so scalar
+        code never gets VU0 noise. Returns {helper, signature, vu0_instructions},
+        strongest matches first, capped at 14."""
+        helpers = self.load_vu0_helpers()
+        if not helpers or not disasm:
+            return []
+        dis_low = disasm.lower()
+        out = []
+        for name, info in helpers.items():
+            matched, rank = [], 0
+            for m in info["mnem"]:
+                base = m.split(".")[0].lower()
+                if re.search(r"\b" + re.escape(base) + r"\b", dis_low):
+                    matched.append(m)
+                    if base.startswith("v") or base in self._VU0_DISTINCTIVE_EXTRA:
+                        rank += 1
+            if rank:
+                out.append({"helper": name, "signature": info["sig"],
+                            "vu0_instructions": matched, "_rank": rank})
+        out.sort(key=lambda h: (-h["_rank"], h["helper"]))
+        for h in out:
+            h.pop("_rank")
+        return out[:14]
 
     def _baserom_level_elf(self, lvl: int):
         import glob
@@ -1114,6 +1269,8 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
             "caller_signatures": decoded["caller_signatures"],
             "inferred_structs": decoded["inferred_structs"],
             "inline_hints": inline_hints,
+            "pal_data_relocs": decoded.get("pal_data_relocs", []),
+            "enclosing_function": decoded.get("enclosing_function"),
         },
         indent=2,
     )
@@ -1130,6 +1287,7 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
             f"Surrounding C Context ({c_path.name}):\n\n{c_context}\n")},
     ]
     best = None  # (score, code, verdict, iteration)
+    bytes_streak = 0  # consecutive BYTES-only verdicts: register/scheduling shape, not structure
     for i in range(1, max_iters + 1):
         print(f"[{func_name}] Iter {i}/{max_iters} -> {model}...", flush=True)
         try:
@@ -1155,6 +1313,18 @@ def match_single_function(tool: Rac4DecompTool, func_name: str, s_file: str, end
         else:
             print(f"[{func_name}] Iter {i}: {score} regressed vs beam best "
                   f"{best[0]} - rebuilding on the best draft", flush=True)
+        # BYTES-only verdicts (same size, a few bytes differ) are register-allocation /
+        # scheduling shapes the host compiler emits its own way; cap them at 3 so the beam
+        # does not burn iterations on diffs C tweaks cannot reach. The best draft still goes
+        # to nonmatching/ with its verdict header (docs/contributing/nonmatching.md).
+        if re.search(r"\bBYTES\s+\d+/\d+", verdict):
+            bytes_streak += 1
+        else:
+            bytes_streak = 0
+        if bytes_streak >= 3:
+            print(f"[{func_name}] {bytes_streak}x BYTES-only (register-allocation shape) - "
+                  f"stopping early; beam best kept for nonmatching/", flush=True)
+            break
         dirs = tool.classify_mips_diff(diff_text)
         note_text = "\nNormalizer notes: " + "; ".join(n for n in notes if n) if notes else ""
         dir_text = "\nRewrite directives: " + "; ".join(dirs[:6]) if dirs else ""
@@ -1319,6 +1489,8 @@ if __name__ == "__main__":
                 "inferred_structs": tool.infer_struct_candidates(asm),
                 "matched_exemplars": [e["file"] for e in tool.find_matched_exemplars(asm)],
                 "inline_hints": tool.detect_inline_patterns(asm),
+                "pal_data_relocs": tool.find_pal_data_relocs(asm),
+                "enclosing_function": tool.find_enclosing_function(args.inspect_func),
             }, indent=2))
     elif args.scan_textures:
         for item in tool.scan_texture_mappings():
