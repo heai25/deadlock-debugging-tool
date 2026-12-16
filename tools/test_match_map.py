@@ -231,6 +231,36 @@ class NativeUpdateTests(unittest.TestCase):
                 self.assertEqual(row[2], "match")
                 self.assertEqual(row[4], ",".join("%s:%s:%08X:%d" % place for place in expected))
 
+    def test_recorded_us_copies_must_still_be_in_the_catalogue_and_match(self):
+        relative = self.prepare("us")
+        name = "func_L01_00100000"
+        primary, same, changed, stale = [
+            ("level_%02d" % i, ".text", i * 0x100000, len(FIRST_CODE)) for i in range(1, 5)]
+        self.tables["us"][name] = (*primary, "shared")
+        self.discs["us"].update({primary: FIRST_CODE, same: FIRST_CODE, changed: bytes(len(FIRST_CODE))})
+        previous = {"name": name, "names": [name], "status": "match",
+                    "places": [primary, same, changed, stale]}
+        shared = match_map.recorded_shared_places([previous], {name: [primary, same, changed]})
+        for masks, expected in (({}, [primary, same]), ({0: 0xFFFF}, [primary])):
+            with self.subTest(masks=masks):
+                row = match_map.native_row(name, relative, {name: (FIRST_CODE, masks)},
+                                           self.tables["us"], shared[name])
+                self.assertEqual(match_map.parse_places(row[4]), expected)
+
+    def test_pal_level_c_counted_under_another_catalogue_name_keeps_its_place(self):
+        relative = self.prepare()
+        name, other = "func_L02_00200000", "func_L01_00100000"
+        first = ("level_01", ".text", 0x00100000, len(FIRST_CODE))
+        own = ("level_02", ".text", 0x00200000, len(FIRST_CODE))
+        self.tables["pal"][other] = (*first, "shared")
+        self.discs["pal"].update({first: FIRST_CODE, own: FIRST_CODE})
+        at = {(1, 0x00100000): (other, len(FIRST_CODE)), (2, 0x00200000): (other, len(FIRST_CODE))}
+        built = {name: (FIRST_CODE, {0: 0xFFFF})}
+        row = match_map.native_row(name, relative, built, self.tables["pal"], (), at)
+        self.assertEqual(row[2:5], ("match", other, "level_02:.text:00200000:12"))
+        self.assertEqual(match_map.native_place(name, self.tables["pal"], {}), (name, None))
+        self.assertEqual(match_map.native_row(name, relative, built, self.tables["pal"])[2], "nomatch")
+
     def test_update_keeps_the_frontbin_copy_of_an_unchanged_match(self):
         relative = self.prepare()
         main_place = "main:.text:00100000:12"
@@ -299,6 +329,18 @@ class NativeUpdateTests(unittest.TestCase):
 
 
 class ExtentTests(unittest.TestCase):
+    def test_shared_pal_function_protects_its_early_return(self):
+        for key in (("main", ".text"), match_map.FRONTBIN_TEXT):
+            with self.subTest(key=key):
+                disc = FakeDisc({}, {(*key, 0x1000): ("whole", 92)})
+                built = {"whole": (bytes(92), {}), "part": (bytes(12), {})}
+                hits = {"part": (key, [0x100C]), "whole": (key, [0x1000])}
+                self.assertEqual(match_map.protect_catalogue_hits(hits, built, disc),
+                                 {"whole": (key, [0x1000])})
+                # An unproved inventory entry can still be recut by a unique find.
+                del hits["whole"]
+                self.assertEqual(match_map.protect_catalogue_hits(hits, built, disc), hits)
+
     def test_only_a_different_overlapping_extent_conflicts(self):
         key = ("level_00", ".text")
         claimed = match_map.Extents([("level_00", ".text", 0x1000, 0x40),
@@ -360,6 +402,57 @@ class NativeFrontbinTwinTests(unittest.TestCase):
         hits, info = match_map.native_frontbin_twins(native, built, FakeDisc(finds, names), claimed)
         self.assertEqual(hits, {"func_00100000": (fb, [0x00300000])})
         self.assertEqual(info, {"func_00100000": ("text", 0x00100000)})
+
+    def test_twins_take_only_the_copy_the_pairs_predict(self):
+        fb = match_map.FRONTBIN_TEXT
+        native = {"func_00108000": ("func_00108000", "src/pal/a.c", "match", "func_00108000",
+                                    "main:.text:00108000:20", 100.0)}
+        built = {"func_00108000": (b"short setter".ljust(20), {})}
+        # the same short code starts a function far away, and at the predicted copy
+        finds = {(fb, b"short setter".ljust(20)): [0x00103000, 0x00107D80]}
+        names = {(*fb, a): ("func_FB_%08X" % a, 20) for a in (0x00103000, 0x00107D80)}
+        offsets = match_map.frontbin_offsets({"func_FB_00102D80": "func_00103000",
+                                              "func_FB_00107E00": "func_00108080"})
+        self.assertEqual(offsets, [(0x00103000, -0x280), (0x00108080, -0x280)])
+        self.assertEqual(match_map.frontbin_copy(offsets, 0x00108000), 0x00107D80)
+        self.assertIsNone(match_map.frontbin_copy([], 0x00108000))
+        disc = FakeDisc(finds, names)
+        hits, _ = match_map.native_frontbin_twins(native, built, disc, match_map.Extents(()), offsets)
+        self.assertEqual(hits, {"func_00108000": (fb, [0x00107D80])})
+        del names[(*fb, 0x00107D80)]               # the copy is not cut yet: no twin, not the other
+        hits, _ = match_map.native_frontbin_twins(native, built, disc, match_map.Extents(()), offsets)
+        self.assertEqual(hits, {})
+
+
+class UsInfoTests(unittest.TestCase):
+    CATALOGUE = {
+        "func_0011A180": ("main", "core.text", 0x0011A180, 32, "function"),
+        "func_003FB4E0": ("main", ".text", 0x003FB4E0, 68, "function"),
+        "func_00400000": ("main", ".text", 0x00400000, 16, "function"),
+        "func_L00_00753168": ("level_00", ".text", 0x00753168, 8, "shared"),
+    }
+
+    def info(self, names):
+        with patch.object(gen_progress_report, "load_functions",
+                          return_value={"func_L01_00410000": {"seg": "ovl_01", "addr": 0x00410000}}), \
+                patch.object(match_map, "us_catalogue", return_value=self.CATALOGUE):
+            return match_map.us_info(names)
+
+    def test_c_counted_under_another_catalogue_name_keeps_its_own_address(self):
+        info = self.info(["func_L00_004F34F8", "func_L01_00627378", "func_003FB4F0",
+                          "func_0011A190", "func_FB_00500000"])
+        self.assertEqual(info["func_L00_004F34F8"], ("overlay", 0x004F34F8))
+        self.assertEqual(info["func_L01_00627378"], ("overlay", 0x00627378))
+        self.assertEqual(info["func_003FB4F0"], ("text", 0x003FB4F0))
+        self.assertEqual(info["func_0011A190"], ("core_text", 0x0011A190))
+        self.assertEqual(info["func_FB_00500000"], ("frontbin", 0x00500000))
+
+    def test_lists_and_catalogue_still_come_first(self):
+        info = self.info(["func_L01_00410000", "func_L00_00753168", "func_00900000", "helper"])
+        self.assertEqual(info["func_L01_00410000"], ("overlay", 0x00410000))
+        self.assertEqual(info["func_L00_00753168"], ("overlay", 0x00753168))
+        self.assertNotIn("func_00900000", info)     # outside every main section
+        self.assertNotIn("helper", info)
 
 
 if __name__ == "__main__":

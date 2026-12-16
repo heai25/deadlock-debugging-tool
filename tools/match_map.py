@@ -298,18 +298,50 @@ SEGMENT_OF = {("main", "core.text"): "core_text", ("main", "net.text"): "net_tex
               ("main", ".text"): "text", ("frontbin", ".text"): "frontbin"}
 
 
-def us_info():
+def us_info(names=()):
     """{US name: (segment, address)}: the old US lists' (config/functions.tsv,
-    config/overlay_functions.tsv), then every US catalogue name they do not have (new_us_names())."""
+    config/overlay_functions.tsv), then every US catalogue name they do not have (new_us_names()),
+    then any of `names` (US C) that neither has, from the name itself (name_info())."""
     import gen_progress_report as g
     out = {}
     for n, f in g.load_functions().items():
         seg = f["seg"]
         out[n] = ("overlay" if seg.startswith("ovl_") else seg, f["addr"])
-    for n, (prog, sec, a, size, kind) in us_catalogue().items():
+    catalogue = us_catalogue()
+    for n, (prog, sec, a, size, kind) in catalogue.items():
         if n not in out:
             out[n] = (SEGMENT_OF.get((prog, sec), "overlay"), a)
+    for n in names:
+        if n not in out:
+            got = name_info(n, catalogue)
+            if got:
+                out[n] = got
     return out
+
+
+def name_info(name, catalogue):
+    """(segment, US address) a US name gives by itself, or None. A recut can count C under
+    another catalogue name (the level 00 copy of a menu function, or a shared function a lower
+    level turns out to have too), so neither list has the name any more; it still says where
+    the function is on the US disc. A main image name takes the section whose catalogue
+    functions span its address."""
+    m = NAME.match(name)
+    if not m:
+        return None
+    a = int(m.group(2), 16)
+    if m.group(1):
+        return ("overlay", a)
+    if name.startswith("func_FB_"):
+        return ("frontbin", a)
+    spans = {}
+    for prog, sec, start, size, kind in catalogue.values():
+        if prog == "main":
+            lo, hi = spans.get(sec, (start, start + size))
+            spans[sec] = (min(lo, start), max(hi, start + size))
+    for sec, (lo, hi) in spans.items():
+        if lo <= a < hi:
+            return (SEGMENT_OF[("main", sec)], a)
+    return None
 
 
 _US = {}
@@ -381,6 +413,19 @@ def resolve(hits_by_name, info):
     return out
 
 
+def protect_catalogue_hits(hits, built, disc):
+    """Keep a resolved PAL find inside an inventory entry only if no C proves that entry.
+
+    A US function can match an early return in another US function shared with PAL.
+    The latter proves its whole extent just as it did before moving out of src/pal/.
+    """
+    proven = Extents((*key, a, len(built[name][0]))
+                     for name, (key, addresses) in hits.items() for a in addresses
+                     if disc.names.get((*key, a), (None, None))[1] == len(built[name][0]))
+    return {name: (key, addresses) for name, (key, addresses) in hits.items()
+            if not any(proven.overlaps(key, a, len(built[name][0])) for a in addresses)}
+
+
 def near_places(near, info, disc):
     """{US name: (key, address, closeness)} for the near misses whose US function's code is a PAL
     function's (retail.normalise() equal, same size)."""
@@ -438,15 +483,51 @@ def native_shared_places():
     }
 
 
-def native_row(name, source, built, table, shared=()):
+def recorded_shared_places(rows, shared):
+    """US shared extents recorded separately from the old lists' single address.
+
+    Keep only catalogue copies. The native comparison must still prove each copy
+    against this build and the current disc before it goes in the new map.
+    """
+    return {r["name"]: [p for p in shared[r["name"]] if p in r["places"]]
+            for r in rows if r["status"] == "match" and len(r["places"]) > 1
+            and r["name"] in shared and r["names"] == [r["name"]]}
+
+
+def level_places():
+    """{(level, address): (catalogue name, size)} of every level place in the selected disc's
+    catalogue."""
+    import level_catalogue
+    return {(level, address): (name, size)
+            for name, kind, size, _, _, places in level_catalogue.read_catalogue()
+            for level, address in places}
+
+
+def native_place(name, table, at=None):
+    """(catalogue name, place) of the function C named NAME names on the selected disc: its own
+    catalogue name's, else, for a level name the regenerated catalogue counts under another name
+    (a shared function is named after the lowest-numbered level that has it), the function at the
+    place the name gives (`at`: level_places()). The place is None when neither has it."""
+    catalogue = pal_catalogue_name(name)
+    if catalogue in table or at is None:
+        return catalogue, table.get(catalogue)
+    m = NAME.match(catalogue)
+    if m and m.group(1):
+        level, address = int(m.group(1)[1:]), int(m.group(2), 16)
+        other = at.get((level, address))
+        if other and other[0] in table:
+            return other[0], ("level_%02d" % level, ".text", address, other[1], table[other[0]][4])
+    return catalogue, None
+
+
+def native_row(name, source, built, table, shared=(), at=None):
     """Compare C named by this disc's catalogue, or inventory PAL C on US."""
     import levels
     if source.startswith("src/pal/") and levels.V == "us":
         return (name, source, "other", "-", "-", 0.0)
     import check_func
     import retail
-    catalogue = pal_catalogue_name(name)
-    place = table.get(catalogue)
+    catalogue, place = native_place(name, table, at)
     if name not in built or place is None:
         return (name, source, "nomatch", "-", "-", 0.0)
     code, masks = built[name]
@@ -466,18 +547,43 @@ def native_row(name, source, built, table, shared=()):
 FRONTBIN_TEXT = ("frontbin", ".text")
 
 
-def native_frontbin_twins(native, built, disc, claimed):
+def frontbin_offsets(pairs):
+    """Sorted [(menu address, frontbin address - menu address)] of frontbin's paired .text
+    functions (frontend_pairs.tsv: frontbin name -> the main image's name)."""
+    out = []
+    for fb, menu in pairs.items():
+        f, m = NAME.match(fb), NAME.match(menu)
+        if f and m:
+            out.append((int(m.group(2), 16), int(f.group(2), 16) - int(m.group(2), 16)))
+    return sorted(out)
+
+
+def frontbin_copy(offsets, address):
+    """Where frontbin's copy of the menu .text at ADDRESS is, by the nearest pair (frontbin's
+    .text is the menu .text linked a second time, shifted by region); None without pairs."""
+    if not offsets:
+        return None
+    i = bisect.bisect_left(offsets, (address, -(1 << 40)))
+    near = [offsets[j] for j in (i - 1, i) if 0 <= j < len(offsets)]
+    return address + min(near, key=lambda pair: abs(pair[0] - address))[1]
+
+
+def native_frontbin_twins(native, built, disc, claimed, offsets=()):
     """({name: (key, [frontbin addresses])}, {name: ("text", menu address)}) of the C of
     src/pal/ that matches in the menu .text: where frontbin's copy of it starts a function of
-    the inventory that no other C proves or overlaps (for resolve(), like the US matches)."""
+    the inventory that no other C proves or overlaps (for resolve(), like the US matches).
+    With the pairs' offsets (frontbin_offsets()), only at the copy they predict: the same code
+    elsewhere in frontbin (a short setter, say) is another function."""
     hits, info = {}, {}
     for name, row in native.items():
         places = parse_places(row[4]) if row[2] == "match" else []
         if not places or places[0][:2] != ("main", ".text"):
             continue
         code, masks = built[name]
+        want = frontbin_copy(offsets, places[0][2])
         found = [a for a in disc.find(FRONTBIN_TEXT, code, masks)
-                 if (*FRONTBIN_TEXT, a) in disc.names
+                 if (want is None or a == want)
+                 and (*FRONTBIN_TEXT, a) in disc.names
                  and not claimed.overlaps(FRONTBIN_TEXT, a, len(code), same=True)]
         if found:
             hits[name] = (FRONTBIN_TEXT, found)
@@ -514,17 +620,21 @@ def write():
     import check_func
     import levels
     pal = Disc()
-    info = us_info()
     src = source_functions()
+    info = us_info(n for n, f in src.items() if not f.startswith("src/pal/"))
     built = compiled()
     new = new_us_names()
     table = check_func.places()
-    shared = native_shared_places() if levels.V == "pal" else {}
+    shared = native_shared_places()
+    if levels.V == "us":
+        shared = recorded_shared_places(read_map(), shared)
+        new.update(shared)
     # the C this disc's catalogue names is compared at its catalogue place first: a match proves
     # its function's extent, so on PAL, where US C is searched for rather than named by its
     # address, the code of other C found inside it (the same tail after PAL's own first
     # instructions, say) is not another function there
-    native = {name: native_row(name, f, built, table, shared.get(pal_catalogue_name(name), ()))
+    at = level_places()
+    native = {name: native_row(name, f, built, table, shared.get(native_place(name, table, at)[0], ()), at)
               for name, f in src.items() if f.startswith("src/pal/") or (levels.V == "us" and name in new)}
     claimed = Extents(place for row in native.values() if row[2] == "match" for place in parse_places(row[4]))
     searched = claimed if levels.V == "pal" else Extents(())
@@ -554,6 +664,8 @@ def write():
                 hits[name] = (k0, [a for k, a in found if k == k0])
                 break
     hits = resolve(hits, info)
+    if levels.V == "pal":
+        hits = protect_catalogue_hits(hits, built, pal)
     # the menu .text's matches in frontbin's copy of it too (its second link): the inventory
     # takes their extents there as well, so the pairs stay pairs
     fb_hits, fb_info = {}, {}
@@ -566,10 +678,14 @@ def write():
                 fb_hits[name] = (FRONTBIN_TEXT, found)
                 fb_info[name] = ("text", addrs[0])
     # and the C of src/pal/ that matches there, so frontbin's copy keeps its proven extent too
-    twins, twin_info = native_frontbin_twins(native, built, pal, claimed)
+    import level_catalogue
+    twins, twin_info = native_frontbin_twins(native, built, pal, claimed,
+                                             frontbin_offsets(level_catalogue.read_pairs()))
     fb_hits.update(twins)
     fb_info.update(twin_info)
     fb_hits = resolve(fb_hits, fb_info)
+    if levels.V == "pal":
+        fb_hits = protect_catalogue_hits(fb_hits, built, pal)
     rows = []
     for name, f in sorted(src.items()):
         if name in native:
